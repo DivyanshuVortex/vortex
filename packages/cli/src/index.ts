@@ -94,7 +94,7 @@ program
   .command("search")
   .description("Search the indexed codebase semantically and get an AI explanation")
   .requiredOption("-q, --query <text>", "Search query")
-  .option("-l, --limit <number>", "Number of results to consider", "5")
+  .option("-l, --limit <number>", "Number of results to consider", "20")
   .option("--expand-query", "Expand the search query using the LLM for better recall")
   .option("--no-cache", "Disable LLM response caching")
   .action(searchCommand);

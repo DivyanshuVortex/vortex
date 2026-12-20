@@ -47,14 +47,16 @@ export class GraphRetriever {
     }
 
     if (focalDeps.size > 0) {
-      const depArray = Array.from(focalDeps);
+      const sourceIds = Array.from(focalIds);
+      const targetIds = new Set<string>();
+      for (const sourceId of sourceIds) {
+        const edges = await prisma.$queryRaw<Array<{ targetChunkId: string }>>`
+          SELECT "targetChunkId" FROM "ChunkDependency" WHERE "sourceChunkId" = ${sourceId}
+        `;
+        edges.forEach(edge => targetIds.add(edge.targetChunkId));
+      }
       const dependencies = await prisma.chunk.findMany({
-        where: {
-          OR: [
-            { name: { in: depArray } },
-            { symbolPath: { in: depArray } },
-          ],
-        },
+        where: { id: { in: Array.from(targetIds) } },
         take: effectiveMax * 2,
       });
 
@@ -68,17 +70,17 @@ export class GraphRetriever {
     }
 
     // ── 2. Reverse dependencies (chunks that call our focals) ──
-    const names = chunks.map(c => c.name).filter(Boolean);
-    const symbolPaths = chunks.map(c => c.symbolPath).filter(Boolean);
-    const allIdentifiers = Array.from(new Set([...names, ...symbolPaths]));
-
-    if (allIdentifiers.length > 0) {
-      const dependentConditions = allIdentifiers.map(identifier => ({
-        dependencies: { contains: `"${identifier}"` },
-      }));
+    if (chunks.length > 0) {
+      const dependentIds = new Set<string>();
+      for (const targetId of focalIds) {
+        const edges = await prisma.$queryRaw<Array<{ sourceChunkId: string }>>`
+          SELECT "sourceChunkId" FROM "ChunkDependency" WHERE "targetChunkId" = ${targetId}
+        `;
+        edges.forEach(edge => dependentIds.add(edge.sourceChunkId));
+      }
 
       const dependents = await prisma.chunk.findMany({
-        where: { OR: dependentConditions },
+        where: { id: { in: Array.from(dependentIds) } },
         take: effectiveMax * 2,
       });
 

@@ -2,6 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { Groq } from "groq-sdk";
 import OpenAI from "openai";
 import { LLMCacheManager } from "./cache";
+import { recordLLMCall, recordLLMCacheHit } from "./llm-usage";
 
 export interface GenerateOptions {
   retries?: number;
@@ -101,6 +102,7 @@ export async function generateWithRetry(
       });
       const cachedResponse = await LLMCacheManager.getCache(cacheInfo.key);
       if (cachedResponse) {
+        recordLLMCacheHit();
         return cachedResponse;
       }
     }
@@ -108,6 +110,8 @@ export async function generateWithRetry(
 
     let modelSuccess = false;
     let responseText = "";
+    let inputTokens = 0;
+    let outputTokens = 0;
 
     for (let i = 0; i < maxRetriesPerModel; i++) {
       try {
@@ -128,6 +132,8 @@ export async function generateWithRetry(
             timeoutPromise,
           ]);
           responseText = response.text || "";
+          inputTokens = response.usageMetadata?.promptTokenCount ?? 0;
+          outputTokens = response.usageMetadata?.candidatesTokenCount ?? 0;
         } else if (isOpenRouter) {
           const openRouterKeys = getApiKeys('OPENROUTER_API_KEY');
           const keyToUse = openRouterKeys.length > 0 ? openRouterKeys[i % openRouterKeys.length] : process.env.OPENROUTER_API_KEY;
@@ -145,6 +151,8 @@ export async function generateWithRetry(
             timeoutPromise,
           ]);
           responseText = response.choices[0]?.message?.content || "";
+          inputTokens = response.usage?.prompt_tokens ?? 0;
+          outputTokens = response.usage?.completion_tokens ?? 0;
         } else {
           const groqKeys = getApiKeys('GROQ_API_KEY');
           const keyToUse = groqKeys.length > 0 ? groqKeys[i % groqKeys.length] : process.env.GROQ_API_KEY;
@@ -162,6 +170,8 @@ export async function generateWithRetry(
             timeoutPromise,
           ]);
           responseText = response.choices[0]?.message?.content || "";
+          inputTokens = response.usage?.prompt_tokens ?? 0;
+          outputTokens = response.usage?.completion_tokens ?? 0;
         }
 
         if (!responseText.trim()) {
@@ -185,6 +195,7 @@ export async function generateWithRetry(
 
 
     if (modelSuccess) {
+      recordLLMCall(inputTokens, outputTokens);
       await LLMCacheManager.setWorkingModel(model);
       if (useCache && cacheInfo) {
         await LLMCacheManager.setCache({

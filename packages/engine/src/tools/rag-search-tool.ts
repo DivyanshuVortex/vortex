@@ -19,7 +19,7 @@ export class RagSearchTool implements AgentTool {
     }
 
     try {
-      const results = await this.hybridRetriever.search(query, { topK: 5 });
+      const results = await this.hybridRetriever.search(query, { topK: 20 });
 
       if (results.length === 0) {
         return `No relevant memory found for query: "${query}".`;

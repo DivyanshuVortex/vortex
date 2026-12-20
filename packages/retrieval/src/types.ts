@@ -81,4 +81,25 @@ export interface HybridRetrieverConfig {
   useGraph?: boolean;
   /** Whether to expand parent context after reranking (default: false) */
   expandParentContext?: boolean;
+  profile?: Partial<RetrievalProfile>;
 }
+
+export interface RetrievalProfile {
+  vectorCandidates: number;
+  bm25Candidates: number;
+  graphCandidates: number;
+  rerankCandidates: number;
+  finalChunks: number;
+  maxChunksPerFile: number;
+  contextTokenBudget: number;
+}
+
+export const DEFAULT_RETRIEVAL_PROFILE: RetrievalProfile = {
+  vectorCandidates: 50,
+  bm25Candidates: 50,
+  graphCandidates: 25,
+  rerankCandidates: 50,
+  finalChunks: 20,
+  maxChunksPerFile: 3,
+  contextTokenBudget: 12000,
+};
