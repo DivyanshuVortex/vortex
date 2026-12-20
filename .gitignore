@@ -92,3 +92,7 @@ Desktop.ini
 *.tgz
 .vortex-bm25.json
 .vortex.db
+.vortex-hnsw.bin
+.vortex-hnsw.map.json
+.vortex-index-generation.json
+.vortex_backup/
