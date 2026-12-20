@@ -2,7 +2,7 @@ import ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
 import crypto from "crypto";
-import { Chunk, ChunkKind } from "../chunker";
+import { Chunk, ChunkKind, createChunkId } from "../chunker";
 import { LanguageParser } from "./parser-registry";
 
 const COMMON_BUILTINS = new Set([
@@ -181,7 +181,7 @@ export class TypeScriptParser implements LanguageParser {
       }
 
       const chunk: Chunk = {
-        id: `${symbolPath}:${hash.slice(0, 12)}`,
+        id: createChunkId(filePath, symbolPath, hash, startLine),
         file: filePath,
         language: getLanguage(filePath),
         name,
@@ -215,7 +215,7 @@ export class TypeScriptParser implements LanguageParser {
       if (ts.isClassDeclaration(node) && node.name) {
         const className = node.name.getText(sourceFile);
         const classHash = getHash(node.getText(sourceFile));
-        const classChunkId = `${className}:${classHash.slice(0, 12)}`;
+        const classChunkId = createChunkId(filePath, className, classHash, getLine(node.getStart(sourceFile)));
 
         createChunk({
           node,

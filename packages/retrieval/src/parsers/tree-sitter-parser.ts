@@ -1,6 +1,6 @@
 import * as path from "path";
 import crypto from "crypto";
-import { Chunk, ChunkKind } from "../chunker";
+import { Chunk, ChunkKind, createChunkId } from "../chunker";
 import { LanguageParser } from "./parser-registry";
 
 /**
@@ -290,7 +290,7 @@ class TreeSitterParser implements LanguageParser {
         }
 
         const chunk: Chunk = {
-          id: `${symbolPath}:${hash.slice(0, 12)}`,
+          id: createChunkId(filePath, symbolPath, hash, startLine),
           file: filePath,
           language: config.language,
           name,
