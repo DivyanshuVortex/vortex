@@ -102,6 +102,19 @@ export class CrossEncoderReranker {
    */
   private truncateForModel(content: string, maxChars: number = 1500): string {
     if (content.length <= maxChars) return content;
-    return content.slice(0, maxChars) + "...";
+
+    const headChars = Math.floor(maxChars * 0.55);
+    const tailChars = Math.floor(maxChars * 0.3);
+    const middleChars = Math.max(0, maxChars - headChars - tailChars - 20);
+    const middleStart = Math.max(headChars, Math.floor((content.length - middleChars) / 2));
+    const middleEnd = middleStart + middleChars;
+
+    return [
+      content.slice(0, headChars),
+      "\n... middle ...\n",
+      content.slice(middleStart, middleEnd),
+      "\n... tail ...\n",
+      content.slice(-tailChars),
+    ].join("");
   }
 }

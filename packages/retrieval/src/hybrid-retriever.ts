@@ -10,6 +10,8 @@ import {
   RetrievalSource,
   ScoredChunk,
   HybridRetrieverConfig,
+  DEFAULT_RETRIEVAL_PROFILE,
+  RetrievalProfile,
 } from "./types";
 
 /**
@@ -71,24 +73,30 @@ export class HybridRetriever {
     query: string,
     config?: HybridRetrieverConfig
   ): Promise<RetrievalResult[]> {
-    const candidatesPerMethod = config?.candidatesPerMethod ?? 20;
-    const topK = config?.topK ?? 10;
+    const profile: RetrievalProfile = {
+      ...DEFAULT_RETRIEVAL_PROFILE,
+      ...config?.profile,
+    };
+    const vectorCandidates = config?.candidatesPerMethod ?? profile.vectorCandidates;
+    const bm25Candidates = config?.candidatesPerMethod ?? profile.bm25Candidates;
+    const graphCandidates = config?.candidatesPerMethod ?? profile.graphCandidates;
+    const topK = config?.topK ?? profile.finalChunks;
     const useReranker = config?.useReranker ?? true;
     const useGraph = config?.useGraph ?? true;
 
     // Stage 1: Parallel vector + BM25 search
     const [vectorResults, bm25Results] = await Promise.all([
-      this.vectorSearch(query, candidatesPerMethod),
-      this.bm25Search(query, candidatesPerMethod),
+      this.vectorSearch(query, vectorCandidates),
+      this.bm25Search(query, bm25Candidates),
     ]);
 
     // Stage 2: Initial RRF fusion to find focal chunks for graph expansion
     let graphResults: ScoredChunk[] = [];
     if (useGraph) {
-      const initialFused = this.reciprocalRankFusion(vectorResults, bm25Results, [], 5);
+      const initialFused = this.reciprocalRankFusion(vectorResults, bm25Results, [], Math.min(10, graphCandidates));
       const focalChunks = initialFused.map(r => r.chunk);
       if (focalChunks.length > 0) {
-        graphResults = await this.graphRetriever.getNeighbors(focalChunks, candidatesPerMethod);
+        graphResults = await this.graphRetriever.getNeighbors(focalChunks, graphCandidates);
       }
     }
 
@@ -97,7 +105,7 @@ export class HybridRetriever {
       vectorResults,
       bm25Results,
       graphResults,
-      topK * 2
+      profile.rerankCandidates
     );
 
     // Stage 4: Cross-encoder reranking
@@ -105,7 +113,7 @@ export class HybridRetriever {
       const chunksToRerank = fusedResults.map(r => r.chunk);
       const reranked = await this.reranker.rerank(query, chunksToRerank, topK);
 
-      return reranked.map((scored, rank) => {
+      return this.applyFinalSelection(reranked.map((scored, rank) => {
         const originalResult = fusedResults.find(r => r.chunk.id === scored.chunk.id);
         return {
           chunk: scored.chunk,
@@ -113,13 +121,36 @@ export class HybridRetriever {
           source: "hybrid" as RetrievalSource,
           rank: rank + 1,
         };
-      });
+      }), profile);
     }
 
-    return fusedResults.slice(0, topK).map((r, rank) => ({
+    return this.applyFinalSelection(fusedResults.slice(0, topK).map((r, rank) => ({
       ...r,
       rank: rank + 1,
-    }));
+    })), profile);
+  }
+
+  private applyFinalSelection(
+    results: RetrievalResult[],
+    profile: RetrievalProfile,
+  ): RetrievalResult[] {
+    const selected: RetrievalResult[] = [];
+    const fileCounts = new Map<string, number>();
+    let estimatedTokens = 0;
+
+    for (const result of results) {
+      const fileCount = fileCounts.get(result.chunk.file) ?? 0;
+      const estimatedChunkTokens = Math.ceil(result.chunk.content.length / 4);
+      if (fileCount >= profile.maxChunksPerFile) continue;
+      if (selected.length >= profile.finalChunks) break;
+      if (estimatedTokens + estimatedChunkTokens > profile.contextTokenBudget && selected.length > 0) continue;
+
+      selected.push({ ...result, rank: selected.length + 1 });
+      fileCounts.set(result.chunk.file, fileCount + 1);
+      estimatedTokens += estimatedChunkTokens;
+    }
+
+    return selected;
   }
 
   /**

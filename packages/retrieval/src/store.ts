@@ -3,6 +3,7 @@ import { Chunk, ChunkKind } from "./chunker";
 import { RetrievalResult } from "./types";
 import * as path from "path";
 import * as fs from "fs";
+import { parseStoredEmbedding, serializeEmbedding } from "./embedding-format";
 
 // ─────────────────────────────────────────────
 // HNSW Index (try native, graceful fallback)
@@ -27,6 +28,7 @@ export interface SearchFilter {
 const DEFAULT_DIMENSIONS = 384;  // MiniLM-L6-v2
 const DEFAULT_MAX_ELEMENTS = 50000;
 const HNSW_INDEX_FILE = ".vortex-hnsw.bin";
+const HNSW_MAP_FILE = ".vortex-hnsw.map.json";
 
 /**
  * VectorStore — Manages chunk embeddings in SQLite + HNSW ANN index.
@@ -58,6 +60,9 @@ export class VectorStore {
     const indexPath = rootDir
       ? path.join(rootDir, HNSW_INDEX_FILE)
       : HNSW_INDEX_FILE;
+    const mapPath = rootDir
+      ? path.join(rootDir, HNSW_MAP_FILE)
+      : HNSW_MAP_FILE;
 
     this.hnswIndex = new HierarchicalNSW("cosine", this.dimensions);
 
@@ -65,35 +70,26 @@ export class VectorStore {
     if (fs.existsSync(indexPath)) {
       try {
         this.hnswIndex.readIndexSync(indexPath);
-        await this.rebuildIdMaps();
-        return;
+        if (fs.existsSync(mapPath)) {
+          const persistedMap = JSON.parse(fs.readFileSync(mapPath, "utf8")) as Array<string | null>;
+          this.idToLabel.clear();
+          this.labelToId.clear();
+          this.nextLabel = persistedMap.length;
+          persistedMap.forEach((id, label) => {
+            if (id) {
+              this.idToLabel.set(id, label);
+              this.labelToId.set(label, id);
+            }
+          });
+          return;
+        }
+        console.warn("[VectorStore] HNSW label map missing. Rebuilding for correctness.");
       } catch {
         console.warn("[VectorStore] Failed to load HNSW index, will rebuild.");
       }
     }
 
-    // Initialize fresh index
-    this.hnswIndex.initIndex(this.maxElements);
-  }
-
-  /**
-   * Rebuild ID maps from the database after loading HNSW index.
-   */
-  private async rebuildIdMaps(): Promise<void> {
-    const allChunks = await prisma.chunk.findMany({
-      select: { id: true },
-      orderBy: { id: "asc" },
-    });
-
-    this.idToLabel.clear();
-    this.labelToId.clear();
-    this.nextLabel = 0;
-
-    for (const chunk of allChunks) {
-      this.idToLabel.set(chunk.id, this.nextLabel);
-      this.labelToId.set(this.nextLabel, chunk.id);
-      this.nextLabel++;
-    }
+    await this.rebuildHnswFromDB();
   }
 
   /**
@@ -102,6 +98,9 @@ export class VectorStore {
   public async upsert(chunks: Chunk[], embeddings: number[][]): Promise<void> {
     if (chunks.length === 0 || chunks.length !== embeddings.length) {
       throw new Error("Chunks and embeddings length mismatch or empty.");
+    }
+    if (embeddings.some((embedding) => !embedding)) {
+      throw new Error("Embedding batch contains an empty vector.");
     }
 
     // DB upsert via Prisma transaction
@@ -124,7 +123,7 @@ export class VectorStore {
             endLine: chunk.endLine,
             hash: chunk.hash,
             content: chunk.content,
-            embedding: JSON.stringify(embeddings[i]),
+            embedding: serializeEmbedding(embeddings[i]!),
           },
           create: {
             id: chunk.id,
@@ -142,11 +141,13 @@ export class VectorStore {
             endLine: chunk.endLine,
             hash: chunk.hash,
             content: chunk.content,
-            embedding: JSON.stringify(embeddings[i]),
+            embedding: serializeEmbedding(embeddings[i]!),
           },
         })
       )
     );
+
+    await this.refreshDependencyEdges(chunks);
 
     // HNSW upsert
     if (this.hnswIndex) {
@@ -207,7 +208,7 @@ export class VectorStore {
     filter?: SearchFilter
   ): Promise<RetrievalResult[]> {
     // Over-fetch to account for filtering
-    const fetchLimit = filter ? Math.min(limit * 5, this.labelToId.size) : limit;
+    const fetchLimit = filter ? this.labelToId.size : limit;
 
     const result = this.hnswIndex.searchKnn(queryEmbedding, fetchLimit);
     const chunkIds: string[] = [];
@@ -262,7 +263,6 @@ export class VectorStore {
 
     const dbChunks = await prisma.chunk.findMany({
       where: whereClause,
-      take: 2000,
     });
 
     if (dbChunks.length === 0) return [];
@@ -271,8 +271,8 @@ export class VectorStore {
       let similarity = -1;
       if (dbChunk.embedding) {
         try {
-          const chunkEmbedding = JSON.parse(dbChunk.embedding) as number[];
-          similarity = cosineSimilarity(queryEmbedding, chunkEmbedding);
+          const chunkEmbedding = parseStoredEmbedding(dbChunk.embedding);
+          if (chunkEmbedding) similarity = cosineSimilarity(queryEmbedding, chunkEmbedding);
         } catch {
           // Invalid embedding
         }
@@ -299,16 +299,20 @@ export class VectorStore {
   }
 
   public async deleteByFile(file: string): Promise<void> {
-    // Remove from HNSW (mark for rebuild)
+    await this.deleteByIds(await this.getIdsByFile(file));
+  }
+
+  public async deleteByIds(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+
     if (this.hnswIndex) {
-      const ids = await this.getIdsByFile(file);
       for (const id of ids) {
         const label = this.idToLabel.get(id);
         if (label !== undefined) {
           try {
             this.hnswIndex.markDelete(label);
           } catch {
-            // Label might not exist in index
+            // Label might not exist in the loaded index.
           }
           this.idToLabel.delete(id);
           this.labelToId.delete(label);
@@ -317,7 +321,34 @@ export class VectorStore {
       this.indexDirty = true;
     }
 
-    await prisma.chunk.deleteMany({ where: { file } });
+    for (const id of ids) {
+      await prisma.$executeRaw`
+        DELETE FROM "ChunkDependency"
+        WHERE "sourceChunkId" = ${id} OR "targetChunkId" = ${id}
+      `;
+    }
+    await prisma.chunk.deleteMany({ where: { id: { in: ids } } });
+  }
+
+  private async refreshDependencyEdges(chunks: Chunk[]): Promise<void> {
+    for (const chunk of chunks) {
+      await prisma.$executeRaw`DELETE FROM "ChunkDependency" WHERE "sourceChunkId" = ${chunk.id}`;
+
+      for (const dependencyName of chunk.dependencies) {
+        const targets = await prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT "id" FROM "Chunk"
+          WHERE "name" = ${dependencyName} OR "symbolPath" = ${dependencyName}
+        `;
+
+        for (const target of targets) {
+          if (target.id === chunk.id) continue;
+          await prisma.$executeRaw`
+            INSERT OR IGNORE INTO "ChunkDependency" ("sourceChunkId", "targetChunkId", "dependencyName")
+            VALUES (${chunk.id}, ${target.id}, ${dependencyName})
+          `;
+        }
+      }
+    }
   }
 
   /**
@@ -329,9 +360,20 @@ export class VectorStore {
     const indexPath = rootDir
       ? path.join(rootDir, HNSW_INDEX_FILE)
       : HNSW_INDEX_FILE;
+    const mapPath = rootDir
+      ? path.join(rootDir, HNSW_MAP_FILE)
+      : HNSW_MAP_FILE;
 
     try {
-      this.hnswIndex.writeIndexSync(indexPath);
+      const indexTempPath = `${indexPath}.tmp`;
+      const mapTempPath = `${mapPath}.tmp`;
+      this.hnswIndex.writeIndexSync(indexTempPath);
+      fs.writeFileSync(
+        mapTempPath,
+        JSON.stringify(Array.from({ length: this.nextLabel }, (_, label) => this.labelToId.get(label) ?? null)),
+      );
+      fs.renameSync(indexTempPath, indexPath);
+      fs.renameSync(mapTempPath, mapPath);
       this.indexDirty = false;
     } catch (err) {
       console.warn("[VectorStore] Failed to save HNSW index:", err);
@@ -349,7 +391,7 @@ export class VectorStore {
       orderBy: { id: "asc" },
     });
 
-    const validChunks = allChunks.filter((c: any) => c.embedding);
+    const validChunks = allChunks.filter((c: any) => parseStoredEmbedding(c.embedding));
 
     this.maxElements = Math.max(DEFAULT_MAX_ELEMENTS, validChunks.length * 2);
     this.hnswIndex = new HierarchicalNSW("cosine", this.dimensions);
@@ -361,7 +403,8 @@ export class VectorStore {
 
     for (const dbChunk of validChunks) {
       try {
-        const embedding = JSON.parse((dbChunk as any).embedding) as number[];
+        const embedding = parseStoredEmbedding((dbChunk as any).embedding);
+        if (!embedding) continue;
         const label = this.nextLabel++;
         this.idToLabel.set(dbChunk.id, label);
         this.labelToId.set(label, dbChunk.id);

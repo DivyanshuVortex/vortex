@@ -1,6 +1,6 @@
 import * as path from "path";
 import crypto from "crypto";
-import { Chunk, ChunkKind } from "../chunker";
+import { Chunk, ChunkKind, createChunkId } from "../chunker";
 import { LanguageParser } from "./parser-registry";
 
 const FALLBACK_KEYWORD_BLOCKLIST = new Set([
@@ -65,7 +65,7 @@ export class FallbackParser implements LanguageParser {
   ): Chunk {
     const hash = this.getHash(source);
     return {
-      id: `${filename}:${hash.slice(0, 12)}`,
+      id: createChunkId(filePath, filename, hash, 1),
       file: filePath,
       language,
       name: basename,
@@ -102,7 +102,7 @@ export class FallbackParser implements LanguageParser {
       const windowName = `${basename}_w${windowIndex}`;
 
       chunks.push({
-        id: `${filename}:w${windowIndex}:${windowHash.slice(0, 12)}`,
+        id: createChunkId(filePath, `${filename}:w${windowIndex}`, windowHash, windowStartLine),
         file: filePath,
         language,
         name: windowName,

@@ -50,6 +50,11 @@ export interface Chunk {
   content: string;
 }
 
+/** Build a repository-local unique key for a chunk. */
+export function createChunkId(filePath: string, symbolPath: string, hash: string, startLine = 0): string {
+  return `${path.normalize(filePath)}:${symbolPath}:${startLine}:${hash}`;
+}
+
 // ─────────────────────────────────────────────
 // Main chunking function
 // ─────────────────────────────────────────────

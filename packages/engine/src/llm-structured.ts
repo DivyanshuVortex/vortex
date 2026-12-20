@@ -34,7 +34,7 @@ export async function generateStructured<T>(
       }
 
       // 4. On failure, inject error back
-      const errorMsg = result.error.errors.map(e => `${e.path.join(".")}: ${e.message}`).join("\n");
+      const errorMsg = result.error.issues.map(e => `${e.path.join(".")}: ${e.message}`).join("\n");
       if (process.env.DEBUG) {
         console.warn(`[Structured LLM] Validation failed (Attempt ${attempt}/${maxRetries}):\n${errorMsg}`);
       }

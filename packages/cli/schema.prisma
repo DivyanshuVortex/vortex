@@ -28,6 +28,16 @@ model Chunk {
   updatedAt    DateTime @updatedAt
 }
 
+model ChunkDependency {
+  sourceChunkId  String
+  targetChunkId  String
+  dependencyName String
+
+  @@id([sourceChunkId, targetChunkId])
+  @@index([targetChunkId])
+  @@index([sourceChunkId])
+}
+
 /// Persistent memory entries for architectural decisions, known bugs,
 /// and review summaries. Enables Vortex to recall past context.
 model Memory {

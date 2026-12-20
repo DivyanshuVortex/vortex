@@ -50,6 +50,8 @@ vortex solve "Refactor the authentication middleware to use JWT"
 vortex review --pr 42
 ```
 
+After a query completes Vortex prints the number of LLM calls and the input and output token totals. Cached responses are shown as cache hits and do not count as new provider calls.
+
 ---
 
 ## Core Features
@@ -65,6 +67,32 @@ vortex review --pr 42
 - **`vortex search -q <query>`**: Semantic, natural language code search backed by AI explanations.
 - **`vortex issue --id <id>`**: Analyzes GitHub issues and proposes step-by-step local code fixes.
 - **`vortex graph`**: Automatically generates Mermaid dependency graphs of your files or entire project.
+
+### Search options
+
+```bash
+# Search with the default result limit
+vortex search -q "How does authorization work?"
+
+# Expand a broad query into focused subqueries
+vortex search -q "How does authorization work?" --expand-query
+
+# Control the number of final chunks returned
+vortex search -q "Where are tokens validated?" --limit 10
+```
+
+Search uses the original query and can add focused subqueries. Results are merged by stable chunk ID. The retrieval pipeline combines vector search BM25 graph expansion and cross-encoder reranking.
+
+For example a broad query such as `How does authorization work?` can be expanded into focused searches such as:
+
+```text
+How does authorization work?
+Where are access tokens validated?
+Which middleware checks user permissions?
+How are unauthorized requests handled?
+```
+
+Vortex searches each query then keeps the highest scoring result for each chunk. Long code chunks are also sampled from the beginning the middle and the end before reranking. This keeps declarations and closing logic visible to the cross-encoder.
 
 *Note: The CLI is deeply optimized for performance. We recently pruned obsolete commands to focus purely on autonomous intelligence.*
 
@@ -109,7 +137,22 @@ Instead of passing code blindly to an LLM, Vortex uses specialized agents:
 Vortex utilizes a multi-layered memory architecture to maintain context without exceeding token limits or sacrificing privacy.
 
 1. **Persistent Agentic Memory (`MemoryService`)**: Acts as episodic memory. Stores review history, architectural decisions, and known bugs in a local SQLite database for cross-PR consistency.
-2. **Hybrid RAG Indexing (`HybridRetriever`)**: Uses AST-aware chunking (powered by native `tree-sitter` for TS, Python, Go, Rust, Java, C/C++), on-device Xenova Transformer dense vector embeddings (accelerated via native ONNX Runtime), and sparse lexical BM25 indexing. An HNSW Approximate Nearest Neighbor (ANN) index ensures lightning-fast vector search over millions of chunks. Finally, cross-encoder reranking ensures only the most relevant context is fed to the LLM.
+2. **Hybrid RAG Indexing (`HybridRetriever`)**: Uses AST-aware chunking powered by `tree-sitter` for TS, Python, Go, Rust, Java, C, and C++. It combines on-device Xenova Transformer embeddings with sparse BM25 search and HNSW vector search. Graph expansion uses normalized chunk dependency IDs. Cross-encoder reranking then selects diverse context within a 12000 token budget.
+
+The default retrieval profile uses 50 vector candidates, 50 BM25 candidates, 25 graph candidates, and a reranking pool of 50 chunks. Final context keeps at most 3 chunks per file.
+
+### Local index files
+
+`vortex init` creates local index data in the project directory:
+
+- `.vortex.db` stores chunks and embeddings
+- `.vortex-bm25.json` stores the BM25 index
+- `.vortex-hnsw.bin` stores the HNSW vector index
+- `.vortex-hnsw.map.json` maps HNSW labels to chunk IDs
+- `.vortex-index-generation.json` records the derived index generation
+- `.vortex_backup/` stores rollback copies made by the agent
+
+These paths are added to `.gitignore` by `vortex init`. A generation mismatch triggers a synchronous index rebuild before search results are returned.
 
 ```mermaid
 graph TD
@@ -152,6 +195,7 @@ Running autonomous agents on your local machine requires strict safety rails. Vo
 Vortex is engineered for speed and cost-efficiency, keeping the heavy lifting local to your machine:
 - **Zero-Cost Indexing**: Generating embeddings for your repository runs entirely on-device via Xenova Transformers (accelerated 3x-5x via native `onnxruntime-node`), meaning **no API costs** and **complete privacy**.
 - **Token Efficiency**: By intelligently chunking code (AST-aware using multi-language `tree-sitter`) and only sending the most relevant segments to the LLM via Cross-Encoder Reranking, Vortex uses significantly fewer tokens.
+- **Usage Visibility**: Search, solve, and review commands report LLM call counts and token usage at the end of each run.
 
 ---
 

@@ -10,7 +10,9 @@ import {
   Chunk,
   RetrievalResult,
   ScannedFile,
+  hasCurrentEmbedding,
 } from "@vortex/retrieval";
+import { IntelligenceAgent } from "./intelligence";
 import { createQueryChunk, SUPPORTED_EXTENSIONS } from "@vortex/shared";
 import * as path from "path";
 import * as fs from "fs";
@@ -29,14 +31,17 @@ export interface IndexerOptions {
 }
 
 export class Indexer {
-  private embedder: LocalEmbedder;
+  private embedder?: LocalEmbedder;
   private store: VectorStore;
   private bm25Index: BM25Index;
 
   constructor() {
-    this.embedder = new LocalEmbedder();
     this.store = new VectorStore();
     this.bm25Index = new BM25Index();
+  }
+
+  private getEmbedder(): LocalEmbedder {
+    return this.embedder ??= new LocalEmbedder();
   }
 
   /**
@@ -45,7 +50,7 @@ export class Indexer {
    *
    * Uses bounded batching for chunk processing, embedding generation, and DB writes.
    */
-  async indexRepository(cwd: string, options?: IndexerOptions): Promise<{ filesProcessed: number; chunksIndexed: number; bm25Documents: number }> {
+  async indexRepository(cwd: string, options?: IndexerOptions): Promise<{ filesProcessed: number; chunksIndexed: number; chunksEmbedded: number; chunksReused: number; bm25Documents: number }> {
     let root = cwd;
     const startTime = Date.now();
     let filesProcessedCount = 0;
@@ -56,9 +61,19 @@ export class Indexer {
     }
 
     await initDatabase();
+    await this.ensureIndexMetadata();
 
     // Initialize HNSW index
     await this.store.initHnswIndex(root);
+
+    const persistedBm25Path = path.join(root, ".vortex-bm25.json");
+    if (fs.existsSync(persistedBm25Path)) {
+      try {
+        this.bm25Index.importIndex(JSON.parse(fs.readFileSync(persistedBm25Path, "utf8")));
+      } catch {
+        console.warn("[Indexer] Persisted BM25 index is invalid. It will be rebuilt.");
+      }
+    }
 
     // ── Discover files ──
     const scannedFiles: ScannedFile[] = [];
@@ -86,6 +101,8 @@ export class Indexer {
     // Track which files we're processing for stale cleanup
     const processedFiles = new Set<string>();
     let totalChunks = 0;
+    let chunksEmbedded = 0;
+    let chunksReused = 0;
 
     // ── Process files in batches ──
     for (let i = 0; i < scannedFiles.length; i += FILE_BATCH_SIZE) {
@@ -110,8 +127,6 @@ export class Indexer {
         }
       }
 
-      if (allBatchChunks.length === 0) continue;
-
       // ── Handle stale chunks for files in this batch ──
       for (const filePath of batchFilePaths) {
         try {
@@ -122,11 +137,7 @@ export class Indexer {
           const orphanedIds = existingIds.filter(id => !newIdsForFile.has(id));
 
           if (orphanedIds.length > 0) {
-            for (const id of orphanedIds) {
-              try {
-                await prisma.chunk.delete({ where: { id } });
-              } catch {}
-            }
+            await this.store.deleteByIds(orphanedIds);
             this.bm25Index.removeDocuments(orphanedIds);
           }
 
@@ -140,14 +151,40 @@ export class Indexer {
         }
       }
 
-      // ── Embed in sub-batches ──
-      for (let j = 0; j < allBatchChunks.length; j += EMBED_BATCH_SIZE) {
-        const embedBatch = allBatchChunks.slice(j, j + EMBED_BATCH_SIZE);
+      if (allBatchChunks.length === 0) {
+        filesProcessedCount += batch.length;
+        if (options?.onProgress) {
+          const elapsed = Date.now() - startTime;
+          const timePerFile = elapsed / filesProcessedCount;
+          const estimatedRemaining = timePerFile * (scannedFiles.length - filesProcessedCount);
+          options.onProgress({ processed: filesProcessedCount, total: scannedFiles.length, elapsed, estimatedRemaining });
+        }
+        continue;
+      }
+
+      // Chunk IDs include their content hash. Reuse embeddings already stored for
+      // unchanged chunks instead of running local inference on every index.
+      const existingChunks = await prisma.chunk.findMany({
+        where: { id: { in: allBatchChunks.map(c => c.id) } },
+        select: { id: true, hash: true, embedding: true },
+      });
+      const existingEmbeddings = new Map(
+        existingChunks.filter(c => hasCurrentEmbedding(c.embedding)).map(c => [c.id, c.hash])
+      );
+      const chunksToEmbed = allBatchChunks.filter(
+        c => existingEmbeddings.get(c.id) !== c.hash
+      );
+      chunksReused += allBatchChunks.length - chunksToEmbed.length;
+
+      // ── Embed changed chunks in sub-batches ──
+      for (let j = 0; j < chunksToEmbed.length; j += EMBED_BATCH_SIZE) {
+        const embedBatch = chunksToEmbed.slice(j, j + EMBED_BATCH_SIZE);
 
         try {
-          const embeddings = await this.embedder.embedChunks(embedBatch);
+          const embeddings = await this.getEmbedder().embedChunks(embedBatch);
           // DB upsert in sub-batches
           await this.store.upsertBatch(embedBatch, embeddings, DB_BATCH_SIZE);
+          chunksEmbedded += embedBatch.length;
         } catch (err) {
           console.warn(`Failed to embed/store batch at offset ${j}:`, err);
         }
@@ -190,7 +227,9 @@ export class Indexer {
     const bm25Path = path.join(root, ".vortex-bm25.json");
     try {
       const indexData = this.bm25Index.exportIndex();
-      fs.writeFileSync(bm25Path, JSON.stringify(indexData));
+      const bm25TempPath = `${bm25Path}.tmp`;
+      fs.writeFileSync(bm25TempPath, JSON.stringify(indexData));
+      fs.renameSync(bm25TempPath, bm25Path);
     } catch (err) {
       console.warn("Failed to persist BM25 index:", err);
     }
@@ -198,9 +237,18 @@ export class Indexer {
     // Save HNSW
     this.store.saveHnswIndex(root);
 
+    const nextGeneration = (await this.getIndexGeneration()) + 1;
+    const generationPath = path.join(root, ".vortex-index-generation.json");
+    const generationTempPath = `${generationPath}.tmp`;
+    fs.writeFileSync(generationTempPath, JSON.stringify({ generation: nextGeneration }));
+    fs.renameSync(generationTempPath, generationPath);
+    await this.setIndexGeneration(nextGeneration);
+
     return {
       filesProcessed: scannedFiles.length,
       chunksIndexed: totalChunks,
+      chunksEmbedded,
+      chunksReused,
       bm25Documents: this.bm25Index.documentCount,
     };
   }
@@ -211,7 +259,7 @@ export class Indexer {
   async search(query: string, limit: number = 5): Promise<RetrievalResult[]> {
     if (process.env.DEBUG) console.log(`Generating embedding for query: "${query}"...`);
     await initDatabase();
-    const queryEmbedding = await this.embedder.embedChunks([
+    const queryEmbedding = await this.getEmbedder().embedChunks([
       createQueryChunk(query),
     ]);
 
@@ -235,6 +283,9 @@ export class Indexer {
    */
   async hybridSearch(query: string, limit: number = 10): Promise<RetrievalResult[]> {
     await initDatabase();
+    await this.ensureIndexMetadata();
+
+    await this.ensureIndexConsistency();
 
     // ── BM25 Recovery ──
     if (this.bm25Index.documentCount === 0) {
@@ -254,11 +305,100 @@ export class Indexer {
     const retriever = new HybridRetriever(
       this.store,
       this.bm25Index,
-      this.embedder
+      this.getEmbedder()
     );
 
     if (process.env.DEBUG) console.log(`Running hybrid search for: "${query}"...`);
     return retriever.search(query, { topK: limit });
+  }
+
+  async plannedHybridSearch(query: string, limit: number = 20, expand = false): Promise<RetrievalResult[]> {
+    await initDatabase();
+    await this.ensureIndexMetadata();
+    await this.ensureIndexConsistency();
+
+    if (this.bm25Index.documentCount === 0) {
+      await this.recoverBM25Index();
+    }
+
+    await this.store.initHnswIndex(process.cwd());
+    const retriever = new HybridRetriever(this.store, this.bm25Index, this.getEmbedder());
+    const queries = [query];
+    if (expand) {
+      try {
+        queries.push(...await new IntelligenceAgent().expandQuery(query));
+      } catch {}
+    }
+
+    const merged = new Map<string, RetrievalResult>();
+    for (const plannedQuery of Array.from(new Set(queries))) {
+      const results = await retriever.search(plannedQuery, { topK: limit });
+      for (const result of results) {
+        const previous = merged.get(result.chunk.id);
+        if (!previous || result.score > previous.score) merged.set(result.chunk.id, result);
+      }
+    }
+
+    return Array.from(merged.values())
+      .sort((left, right) => right.score - left.score)
+      .slice(0, limit)
+      .map((result, index) => ({ ...result, rank: index + 1 }));
+  }
+
+  private async ensureIndexConsistency(): Promise<void> {
+    const generation = await this.getIndexGeneration();
+    const generationPath = path.join(process.cwd(), ".vortex-index-generation.json");
+    let storedGeneration: number | null = null;
+
+    try {
+      if (fs.existsSync(generationPath)) {
+        storedGeneration = JSON.parse(fs.readFileSync(generationPath, "utf8")).generation ?? null;
+      }
+    } catch {
+      storedGeneration = null;
+    }
+
+    if (storedGeneration === generation) return;
+
+    const allChunks = await this.store.loadAllChunks();
+    this.bm25Index.rebuild(allChunks);
+    await this.store.rebuildHnswFromDB();
+    this.store.saveHnswIndex(process.cwd());
+
+    const bm25Path = path.join(process.cwd(), ".vortex-bm25.json");
+    const bm25TempPath = `${bm25Path}.tmp`;
+    fs.writeFileSync(bm25TempPath, JSON.stringify(this.bm25Index.exportIndex()));
+    fs.renameSync(bm25TempPath, bm25Path);
+
+    const generationTempPath = `${generationPath}.tmp`;
+    fs.writeFileSync(generationTempPath, JSON.stringify({ generation }));
+    fs.renameSync(generationTempPath, generationPath);
+  }
+
+  private async ensureIndexMetadata(): Promise<void> {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS "IndexMetadata" (
+        "id" INTEGER NOT NULL PRIMARY KEY,
+        "generation" INTEGER NOT NULL
+      )
+    `);
+    await prisma.$executeRawUnsafe(`
+      INSERT OR IGNORE INTO "IndexMetadata" ("id", "generation") VALUES (1, 0)
+    `);
+  }
+
+  private async getIndexGeneration(): Promise<number> {
+    const rows = await prisma.$queryRaw<Array<{ generation: number }>>`
+      SELECT "generation" FROM "IndexMetadata" WHERE "id" = 1
+    `;
+    return rows[0]?.generation ?? 0;
+  }
+
+  private async setIndexGeneration(generation: number): Promise<void> {
+    await prisma.$executeRaw`
+      INSERT INTO "IndexMetadata" ("id", "generation") VALUES (1, ${generation})
+      ON CONFLICT("id") DO UPDATE SET "generation" = excluded."generation"
+    `;
   }
 
   /**
@@ -304,6 +444,7 @@ export class Indexer {
 }
 
 export * from "./intelligence";
+export * from "./llm-usage";
 export * from "./llm";
 export * from "./agents/types";
 export * from "./agents/base-agent";

@@ -108,8 +108,7 @@ export class LocalEmbedder {
   public async embedChunks(chunks: Chunk[]): Promise<number[][]> {
     if (chunks.length === 0) return [];
 
-    // Use sync formatting for batch performance
-    const formattedTexts = chunks.map(c => this.formatChunkSync(c));
+    const formattedTexts = await Promise.all(chunks.map(c => this.formatChunk(c)));
     const extractor = await this.extractorPromise;
 
     const output = await extractor(formattedTexts, { pooling: 'mean', normalize: true });

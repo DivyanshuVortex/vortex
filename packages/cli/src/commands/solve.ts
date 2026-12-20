@@ -16,11 +16,13 @@ import {
   ApprovalCallback,
   AgentContextChunk,
   IntelligenceAgent,
-  Indexer
+  Indexer,
+  formatLLMUsage
 } from "@vortex/engine";
 import { initDatabase } from "@vortex/db";
 import { getGitRoot, isGitRepo } from "@vortex/git";
 import { VectorStore, LocalEmbedder, BM25Index, HybridRetriever } from "@vortex/retrieval";
+import { ensureVortexGitignore } from "../utils/gitignore";
 
 export async function solveCommand(prompt: string, options: { autoApprove?: boolean; maxSteps?: number; contextChunks?: AgentContextChunk[]; newProject?: string; verify?: string | boolean } = {}) {
   let cwd = process.cwd();
@@ -41,6 +43,9 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       } catch (e) {
         console.error(chalk.red("Failed to initialize git repository."));
       }
+    }
+    if (ensureVortexGitignore(cwd)) {
+      console.log(chalk.gray("Updated .gitignore with Vortex files"));
     }
   }
 
@@ -292,7 +297,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     } catch (e) {}
 
     spinner.stop();
-    const isIncomplete = (result as any).verdict === 'INCOMPLETE' || result.state?.verdict === 'INCOMPLETE';
+    const isIncomplete = (result as any).verdict === 'INCOMPLETE' || (result as any).state?.verdict === 'INCOMPLETE';
     const isComplete = !isIncomplete;
 
     if (isIncomplete) {
@@ -302,6 +307,8 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       console.log(`  ${chalk.green('✔')} Task complete  ·  ${filesChangedCount} files modified  ·  ${iterationCount} iterations`);
       console.log(`  ────────────────────────────────────────\n`);
     }
+
+    console.log(`  ${chalk.gray(formatLLMUsage())}\n`);
 
   } catch (err: any) {
     spinner.fail("Agent encountered an error");

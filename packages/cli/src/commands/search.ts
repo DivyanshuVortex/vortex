@@ -1,4 +1,4 @@
-import { Indexer, IntelligenceAgent, MemoryService, ToolRegistry, GrepTool, FileReadTool } from "@vortex/engine";
+import { Indexer, IntelligenceAgent, MemoryService, ToolRegistry, GrepTool, FileReadTool, formatLLMUsage } from "@vortex/engine";
 
 export async function searchCommand(options: any) {
   const { default: ora } = await import("ora");
@@ -17,19 +17,12 @@ export async function searchCommand(options: any) {
   try {
     spinner.text = options.expandQuery ? "Expanding query and running parallel hybrid search..." : "Running hybrid search (vector + BM25 + cross-encoder)...";
     
-    let queriesToSearch = [options.query];
     const agent = new IntelligenceAgent();
-
-    if (options.expandQuery) {
-      queriesToSearch = await agent.expandQuery(options.query);
-    }
-
-    const allResults = await Promise.all(
-      queriesToSearch.map(q => indexer.hybridSearch(q, parseInt(options.limit, 10)))
+    const uniqueResults = await indexer.plannedHybridSearch(
+      options.query,
+      parseInt(options.limit, 10),
+      options.expandQuery,
     );
-    
-    const flatResults = allResults.flat();
-    const uniqueResults = Array.from(new Map(flatResults.map((res) => [res.chunk.id, res])).values()).sort((a, b) => b.score - a.score).slice(0, parseInt(options.limit, 10));
 
     if (uniqueResults.length === 0) {
       spinner.fail("No relevant code found.");
@@ -71,6 +64,8 @@ export async function searchCommand(options: any) {
         console.log(chalk.gray(`  │ [${i + 1}] ${mem.slice(0, 120)}...`));
       });
     }
+
+    console.log(chalk.gray(`\n${formatLLMUsage()}`));
     
   } catch (err) {
     spinner.fail("Search failed");

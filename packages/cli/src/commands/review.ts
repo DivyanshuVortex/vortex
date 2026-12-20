@@ -5,6 +5,7 @@ import {
   ToolRegistry,
   GrepTool,
   FileReadTool,
+  formatLLMUsage,
 } from "@vortex/engine";
 import { createGithubClient } from "@vortex/github";
 
@@ -194,7 +195,7 @@ export async function reviewCommand(options: any) {
       }
     }
 
-    console.log("");
+    console.log(`\n${chalk.gray(formatLLMUsage())}\n`);
   } catch (err) {
     spinner.fail("Failed to review PR");
     console.error(err);
