@@ -1,6 +1,8 @@
+import { findProjectRoot } from "@vortex/db";
+import { WorkspaceAccess } from "./workspace-access";
 import * as fs from "fs";
 import * as path from "path";
-import { AgentTool, ApprovalCallback } from "./tool-types";
+import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
 import { VectorStore, LocalEmbedder, chunkFile, BM25Index, classifyFile } from "@vortex/retrieval";
 
 /**
@@ -11,10 +13,15 @@ import { VectorStore, LocalEmbedder, chunkFile, BM25Index, classifyFile } from "
  */
 export class FileWriteTool implements AgentTool {
   name = "write_file";
+  readonly effect = "mutate" as const;
   description =
     'Write the contents to a file in the codebase. Args: {"path": "relative file path", "content": "file contents"}. Returns success or error message.';
 
   private cwd: string;
+
+  get workspaceRoot(): string {
+    return this.cwd;
+  }
   private vectorStore?: VectorStore;
   private embedder?: LocalEmbedder;
   private bm25Index?: BM25Index;
@@ -29,43 +36,53 @@ export class FileWriteTool implements AgentTool {
   }
 
   async execute(args: Record<string, string>): Promise<string> {
+    const result = await this.executeStructured(args);
+    return result.output;
+  }
+
+  async executeStructured(args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    if (signal?.aborted) {
+      return { status: "error", output: "Error: File write aborted." };
+    }
+
     const filePath = args.path;
     const content = args.content;
     
     if (!filePath) {
-      return "Error: 'path' argument is required.";
+      return { status: "error", output: "Error: 'path' argument is required." };
     }
     if (content === undefined) {
-      return "Error: 'content' argument is required.";
+      return { status: "error", output: "Error: 'content' argument is required." };
     }
 
-    // Resolve to absolute path within the workspace
-    const absolutePath = path.resolve(this.cwd, filePath);
-
-    // Security: prevent path traversal outside the workspace
-    if (!absolutePath.startsWith(this.cwd)) {
-      return "Error: Cannot write files outside the workspace directory.";
+    let absolutePath: string;
+    try {
+      absolutePath = new WorkspaceAccess(this.cwd).resolveWrite(filePath);
+    } catch (error) {
+      return { status: "error", output: `Error: ${(error as Error).message}` };
     }
 
     // Security: block sensitive files
     const basename = path.basename(absolutePath);
     if (basename.startsWith(".env") || basename === ".vortexenv") {
-      return "Error: Cannot write to environment/secret files.";
+      return { status: "error", output: "Error: Cannot write to environment/secret files." };
     }
 
     if (this.approvalCallback) {
       const approved = await this.approvalCallback("write_file", filePath);
       if (!approved) {
-        return "Error: User denied writing to this file.";
+        return { status: "error", output: "Error: User denied writing to this file." };
       }
     }
 
     try {
+      absolutePath = new WorkspaceAccess(this.cwd).resolveWrite(filePath);
       const dir = path.dirname(absolutePath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
 
+      fs.rmSync(path.join(findProjectRoot(this.cwd), ".vortex-index-generation.json"), { force: true });
       fs.writeFileSync(absolutePath, content, "utf8");
       
       let ragMessage = "";
@@ -87,8 +104,7 @@ export class FileWriteTool implements AgentTool {
             await this.vectorStore.upsert(chunks, embeddings);
             if (this.bm25Index) {
               this.bm25Index.addDocuments(chunks);
-              const bm25Path = path.join(this.cwd, ".vortex-bm25.json");
-              fs.writeFileSync(bm25Path, JSON.stringify(this.bm25Index.exportIndex()));
+
             }
             ragMessage = " (Successfully synced to Project Memory/RAG)";
           }
@@ -97,9 +113,9 @@ export class FileWriteTool implements AgentTool {
         }
       }
 
-      return `Success: Wrote to ${filePath} successfully.${ragMessage}`;
+      return { status: "ok", output: `Success: Wrote to ${filePath} successfully.${ragMessage}` };
     } catch (err: any) {
-      return `Error writing file: ${err.message}`;
+      return { status: "error", output: `Error writing file: ${err.message}` };
     }
   }
 }

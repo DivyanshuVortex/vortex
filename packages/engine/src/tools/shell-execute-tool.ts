@@ -1,9 +1,5 @@
-import { exec } from "child_process";
-import { promisify } from "util";
-import { AgentTool, ApprovalCallback } from "./tool-types";
-
-const execAsync = promisify(exec);
-const BLACKLISTED_COMMANDS = ["rm", "mv", "sudo", "chmod", "chown", "su", "chgrp"];
+import { runProcess } from "./process-runner";
+import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
 
 /**
  * ShellExecuteTool — Executes a shell command.
@@ -12,6 +8,7 @@ const BLACKLISTED_COMMANDS = ["rm", "mv", "sudo", "chmod", "chown", "su", "chgrp
  */
 export class ShellExecuteTool implements AgentTool {
   name = "shell_execute";
+  readonly effect = "mutate" as const;
   description =
     'Execute a shell command. Args: {"command": "the command to run"}. Returns the standard output or error output.';
 
@@ -24,30 +21,30 @@ export class ShellExecuteTool implements AgentTool {
   }
 
   async execute(args: Record<string, string>): Promise<string> {
+    const result = await this.executeStructured(args);
+    return result.output;
+  }
+
+  async executeStructured(args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult> {
     const command = args.command;
     
     if (!command) {
-      return "Error: 'command' argument is required.";
-    }
-
-    const baseCmd = command.trim().split(/\s+/)[0] || "";
-    if (BLACKLISTED_COMMANDS.includes(baseCmd)) {
-      return `Error: Command '${baseCmd}' is blacklisted for safety reasons.`;
-    }
-
-    if ((command.includes(".env") && !command.includes(".env.example")) || command.includes(".vortexenv")) {
-      return "Error: Command attempts to interact with protected environment/secret files. Access denied.";
+      return { status: "error", output: "Error: 'command' argument is required." };
     }
 
     if (this.approvalCallback) {
       const approved = await this.approvalCallback("shell_execute", command);
       if (!approved) {
-        return "Error: User denied execution of this command.";
+        return { status: "error", output: "Error: User denied execution of this command." };
       }
     }
 
     try {
-      const { stdout, stderr } = await execAsync(command, { cwd: this.cwd });
+      const processResult = await runProcess({
+        executable: command, args: [], cwd: this.cwd, shell: true,
+        timeoutMs: 120000, maxOutputBytes: 1048576, signal,
+      });
+      const { stdout, stderr } = processResult;
 
       let result = "";
       if (stdout) {
@@ -56,9 +53,28 @@ export class ShellExecuteTool implements AgentTool {
       if (stderr) {
         result += `STDERR:\n${stderr}\n`;
       }
-      return result || "Success: Command completed with no output.";
+      let isError = false;
+      if (processResult.timedOut) {
+        result += "Error: Command timed out.\n";
+        isError = true;
+      } else if (processResult.cancelled) {
+        result += "Error: Command cancelled.\n";
+        isError = true;
+      } else if (processResult.exitCode !== 0) {
+        result += `Error: Command exited with code ${processResult.exitCode}.\n`;
+        isError = true;
+      }
+      if (processResult.truncated) result += "Output truncated.\n";
+      return {
+        status: isError ? "error" : "ok",
+        truncated: processResult.truncated,
+        output: result || "Success: Command completed with no output.",
+      };
     } catch (err: any) {
-      return `Error executing command: ${err.message}\nSTDOUT: ${err.stdout}\nSTDERR: ${err.stderr}`;
+      return {
+        status: "error",
+        output: `Error executing command: ${err.message}\nSTDOUT: ${err.stdout}\nSTDERR: ${err.stderr}`,
+      };
     }
   }
 }

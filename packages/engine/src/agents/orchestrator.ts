@@ -1,3 +1,4 @@
+import { groundReviewFindings } from "./grounding";
 import { SynthesizerAgent } from "./synthesizer-agent";
 import {
   AgentInput,
@@ -11,6 +12,7 @@ import {
 } from "./types";
 import { AgentTool } from "../tools/tool-types";
 import { generateStructured } from "../llm-structured";
+import { createGeminiClient } from "../llm";
 import { GoogleGenAI } from "@google/genai";
 import { Prompts } from "@vortex/shared";
 
@@ -24,14 +26,10 @@ import { Prompts } from "@vortex/shared";
  */
 export class ReviewOrchestrator {
   private synthesizerAgent: SynthesizerAgent;
-  private client: GoogleGenAI;
+  private client: GoogleGenAI | null;
 
   constructor(apiKey?: string) {
-    const key = apiKey || process.env.GEMINI_API_KEY;
-    if (!key) {
-      throw new Error("GEMINI_API_KEY is not set.");
-    }
-    this.client = new GoogleGenAI({ apiKey: key });
+    this.client = createGeminiClient(apiKey);
     this.synthesizerAgent = new SynthesizerAgent(apiKey);
   }
 
@@ -50,7 +48,8 @@ export class ReviewOrchestrator {
   public async runReview(
     diff: string,
     contextChunks: AgentContextChunk[],
-    memories?: string[]
+    memories?: string[],
+    rootDir = process.cwd()
   ): Promise<OrchestratedReview> {
     const startTime = Date.now();
 
@@ -74,7 +73,7 @@ export class ReviewOrchestrator {
 
     combinedPrompt = Prompts.combinedReviewSystemPrompt + "\n\n" + combinedPrompt;
 
-    let combinedResult: CombinedReviewOutput | null = null;
+    let combinedResult: CombinedReviewOutput;
     try {
       combinedResult = await generateStructured<CombinedReviewOutput>(
         this.client,
@@ -83,19 +82,20 @@ export class ReviewOrchestrator {
         { label: "ReviewOrchestrator (Batched)", maxValidationRetries: 3 }
       );
     } catch (err) {
-      console.error("\nBatched Review failed:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Review analysis failed: ${message}`);
     }
 
     const securityOutput: SecurityOutput = {
-      findings: combinedResult?.securityFindings ?? [],
-      summary: combinedResult?.securitySummary ?? "Security analysis encountered an error.",
-      riskLevel: combinedResult?.securityRiskLevel ?? "low_risk",
+      findings: groundReviewFindings(combinedResult.securityFindings, rootDir).findings,
+      summary: combinedResult.securitySummary,
+      riskLevel: combinedResult.securityRiskLevel,
     };
 
     const architectureOutput: ArchitectureOutput = {
-      findings: combinedResult?.architectureFindings ?? [],
-      summary: combinedResult?.architectureSummary ?? "Architecture analysis encountered an error.",
-      consistencyScore: combinedResult?.architectureConsistencyScore ?? "good",
+      findings: combinedResult.architectureFindings,
+      summary: combinedResult.architectureSummary,
+      consistencyScore: combinedResult.architectureConsistencyScore,
     };
 
     if (process.env.DEBUG) {

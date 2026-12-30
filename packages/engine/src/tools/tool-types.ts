@@ -1,10 +1,18 @@
 /**
- * ApprovalCallback — Function signature for requesting user approval.
+ * ApprovalCallback - Function signature for requesting user approval.
  */
 export type ApprovalCallback = (action: string, description: string) => Promise<boolean>;
 
+export type ToolEffect = "read" | "mutate";
+
+export interface ToolExecutionResult {
+  status: "ok" | "error";
+  output: string;
+  truncated?: boolean;
+}
+
 /**
- * AgentTool — Interface for tools that agents can use to verify their analysis.
+ * AgentTool - Interface for tools that agents can use to verify their analysis.
  *
  * Tools allow agents to go beyond static diff analysis and actually
  * inspect the codebase, run commands, and verify assumptions.
@@ -14,12 +22,17 @@ export interface AgentTool {
   name: string;
   /** Human-readable description (injected into the agent prompt) */
   description: string;
+  /** Whether the tool only reads state or mutates state */
+  readonly effect?: ToolEffect;
+  readonly workspaceRoot?: string;
   /** Executes the tool with the given arguments and returns a string result */
   execute(args: Record<string, string>): Promise<string>;
+  /** Optional structured execution returning explicit status and truncation metadata */
+  executeStructured?(args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult>;
 }
 
 /**
- * ToolRegistry — Central registry for all available agent tools.
+ * ToolRegistry - Central registry for all available agent tools.
  *
  * Usage:
  * ```ts

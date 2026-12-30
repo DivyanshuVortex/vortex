@@ -29,6 +29,14 @@ export function getLLMUsage(): LLMUsageSnapshot {
   return { ...usage };
 }
 
+export function resetLLMUsage(): void {
+  usage.calls = 0;
+  usage.cacheHits = 0;
+  usage.inputTokens = 0;
+  usage.outputTokens = 0;
+  usage.totalTokens = 0;
+}
+
 export function formatLLMUsage(): string {
   const snapshot = getLLMUsage();
   return `LLM usage: ${snapshot.totalTokens.toLocaleString()} tokens across ${snapshot.calls} calls` +

@@ -1,6 +1,8 @@
+import { findProjectRoot } from "@vortex/db";
+import { WorkspaceAccess } from "./workspace-access";
 import * as fs from "fs";
 import * as path from "path";
-import { AgentTool, ApprovalCallback } from "./tool-types";
+import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
 import { VectorStore, LocalEmbedder, chunkFile, BM25Index, classifyFile } from "@vortex/retrieval";
 
 /**
@@ -11,10 +13,15 @@ import { VectorStore, LocalEmbedder, chunkFile, BM25Index, classifyFile } from "
  */
 export class FileEditTool implements AgentTool {
   name = "replace_in_file";
+  readonly effect = "mutate" as const;
   description =
     'Replace a specific block of text in a file. Args: {"path": "relative file path", "target": "exact string to replace", "replacement": "new string to insert"}. The target MUST exactly match the file contents, including indentation.';
 
   private cwd: string;
+
+  get workspaceRoot(): string {
+    return this.cwd;
+  }
   private vectorStore?: VectorStore;
   private embedder?: LocalEmbedder;
   private bm25Index?: BM25Index;
@@ -29,60 +36,70 @@ export class FileEditTool implements AgentTool {
   }
 
   async execute(args: Record<string, string>): Promise<string> {
+    const result = await this.executeStructured(args);
+    return result.output;
+  }
+
+  async executeStructured(args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    if (signal?.aborted) {
+      return { status: "error", output: "Error: File edit aborted." };
+    }
+
     const filePath = args.path;
     const target = args.target;
     const replacement = args.replacement;
     
     if (!filePath) {
-      return "Error: 'path' argument is required.";
+      return { status: "error", output: "Error: 'path' argument is required." };
     }
     if (target === undefined) {
-      return "Error: 'target' argument is required.";
+      return { status: "error", output: "Error: 'target' argument is required." };
     }
     if (replacement === undefined) {
-      return "Error: 'replacement' argument is required.";
+      return { status: "error", output: "Error: 'replacement' argument is required." };
     }
 
-    // Resolve to absolute path within the workspace
-    const absolutePath = path.resolve(this.cwd, filePath);
-
-    // Security: prevent path traversal outside the workspace
-    if (!absolutePath.startsWith(this.cwd)) {
-      return "Error: Cannot edit files outside the workspace directory.";
+    let absolutePath: string;
+    try {
+      absolutePath = new WorkspaceAccess(this.cwd).resolveWrite(filePath);
+    } catch (error) {
+      return { status: "error", output: `Error: ${(error as Error).message}` };
     }
 
     // Security: block sensitive files
     const basename = path.basename(absolutePath);
     if (basename.startsWith(".env") || basename === ".vortexenv") {
-      return "Error: Cannot edit environment/secret files.";
+      return { status: "error", output: "Error: Cannot edit environment/secret files." };
     }
 
     if (!fs.existsSync(absolutePath)) {
-      return `Error: File ${filePath} does not exist. Use write_file to create it.`;
+      return { status: "error", output: `Error: File ${filePath} does not exist. Use write_file to create it.` };
     }
 
     if (this.approvalCallback) {
       const approved = await this.approvalCallback("replace_in_file", filePath);
       if (!approved) {
-        return "Error: User denied editing this file.";
+        return { status: "error", output: "Error: User denied editing this file." };
       }
     }
 
     try {
+      absolutePath = new WorkspaceAccess(this.cwd).resolveWrite(filePath);
       const originalContent = fs.readFileSync(absolutePath, "utf8");
       
       const occurrences = originalContent.split(target).length - 1;
       
       if (occurrences === 0) {
-        return "Error: The exact 'target' string was not found in the file. Ensure you matched indentation and formatting perfectly.";
+        return { status: "error", output: "Error: The exact 'target' string was not found in the file. Ensure you matched indentation and formatting perfectly." };
       }
       
       if (occurrences > 1) {
-        return `Error: The 'target' string was found ${occurrences} times in the file. The target must be unique to avoid accidental replacements of the wrong block.`;
+        return { status: "error", output: `Error: The 'target' string was found ${occurrences} times in the file. The target must be unique to avoid accidental replacements of the wrong block.` };
       }
 
       const newContent = originalContent.replace(target, replacement);
       
+      fs.rmSync(path.join(findProjectRoot(this.cwd), ".vortex-index-generation.json"), { force: true });
       fs.writeFileSync(absolutePath, newContent, "utf8");
       
       let ragMessage = "";
@@ -104,8 +121,7 @@ export class FileEditTool implements AgentTool {
             await this.vectorStore.upsert(chunks, embeddings);
             if (this.bm25Index) {
               this.bm25Index.addDocuments(chunks);
-              const bm25Path = path.join(this.cwd, ".vortex-bm25.json");
-              fs.writeFileSync(bm25Path, JSON.stringify(this.bm25Index.exportIndex()));
+
             }
             ragMessage = " (Successfully synced to Project Memory/RAG)";
           }
@@ -114,9 +130,9 @@ export class FileEditTool implements AgentTool {
         }
       }
 
-      return `Success: Replaced target block in ${filePath} successfully.${ragMessage}`;
+      return { status: "ok", output: `Success: Replaced target block in ${filePath} successfully.${ragMessage}` };
     } catch (err: any) {
-      return `Error editing file: ${err.message}`;
+      return { status: "error", output: `Error editing file: ${err.message}` };
     }
   }
 }

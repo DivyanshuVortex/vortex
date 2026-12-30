@@ -1,22 +1,18 @@
 import { GoogleGenAI } from "@google/genai";
 import { ReviewOrchestrator } from "./agents/orchestrator";
 import { OrchestratedReview, AgentContextChunk } from "./agents/types";
-import { generateWithRetry } from "./llm";
+import { createGeminiClient, generateWithRetry } from "./llm";
 import { execSync } from "child_process";
 import * as crypto from "crypto";
 import { Prompts } from "@vortex/shared";
 
 export class IntelligenceAgent {
-  private client: GoogleGenAI;
+  private client: GoogleGenAI | null;
   private orchestrator: ReviewOrchestrator;
 
   constructor(apiKey?: string) {
-    const key = apiKey || process.env.GEMINI_API_KEY;
-    if (!key) {
-      throw new Error("GEMINI_API_KEY is not set.");
-    }
-    this.client = new GoogleGenAI({ apiKey: key });
-    this.orchestrator = new ReviewOrchestrator(key);
+    this.client = createGeminiClient(apiKey);
+    this.orchestrator = new ReviewOrchestrator(apiKey);
   }
 
   private async callLLM(prompt: string, cacheOpts?: { commitHash?: string, retrievalContextHash?: string, bypassCache?: boolean }): Promise<string> {

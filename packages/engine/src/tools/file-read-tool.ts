@@ -1,9 +1,12 @@
+import { WorkspaceAccess } from "./workspace-access";
 import * as fs from "fs";
 import * as path from "path";
-import { AgentTool } from "./tool-types";
+import { AgentTool, ToolExecutionResult } from "./tool-types";
+
+const DEFAULT_MAX_LINES = 100;
 
 /**
- * FileReadTool — Reads a file from the local codebase.
+ * FileReadTool - Reads a file from the local codebase.
  *
  * Agents use this to inspect files not included in the original context chunks:
  * - "What does the configuration file look like?"
@@ -14,58 +17,100 @@ import { AgentTool } from "./tool-types";
  */
 export class FileReadTool implements AgentTool {
   name = "read_file";
+  readonly effect = "read" as const;
   description =
-    'Read the contents of a file from the codebase. Args: {"path": "relative file path", "startLine": "optional start line", "endLine": "optional end line"}. Returns file contents.';
+    'Read the contents of a file from the codebase. Args: {"path": "relative file path", "startLine": "optional 1-based start line", "endLine": "optional 1-based end line"}. Returns file contents.';
 
   private cwd: string;
+
+  get workspaceRoot(): string {
+    return this.cwd;
+  }
 
   constructor(cwd?: string) {
     this.cwd = cwd || process.cwd();
   }
 
   async execute(args: Record<string, string>): Promise<string> {
+    const result = await this.executeStructured(args);
+    return result.output;
+  }
+
+  async executeStructured(args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    if (signal?.aborted) {
+      return { status: "error", output: "Error: File read aborted." };
+    }
+
     const filePath = args.path;
     if (!filePath) {
-      return "Error: 'path' argument is required.";
+      return { status: "error", output: "Error: 'path' argument is required." };
     }
 
-    // Resolve to absolute path within the workspace
-    const absolutePath = path.resolve(this.cwd, filePath);
-
-    // Security: prevent path traversal outside the workspace
-    if (!absolutePath.startsWith(this.cwd)) {
-      return "Error: Cannot read files outside the workspace directory.";
+    let absolutePath: string;
+    try {
+      absolutePath = new WorkspaceAccess(this.cwd).resolveRead(filePath);
+    } catch (error) {
+      return { status: "error", output: `Error: ${(error as Error).message}` };
     }
 
-    // Security: block sensitive files but allow examples
     const basename = path.basename(absolutePath);
     if ((basename.startsWith(".env") && basename !== ".env.example") || basename === ".vortexenv") {
-      return "Error: Cannot read environment/secret files.";
+      return { status: "error", output: "Error: Cannot read environment/secret files." };
     }
 
     if (!fs.existsSync(absolutePath)) {
-      return `Error: File not found: ${filePath}`;
+      return { status: "error", output: `Error: File not found: ${filePath}` };
+    }
+
+    let startLine = 1;
+    if (args.startLine !== undefined && args.startLine !== "") {
+      const trimmed = String(args.startLine).trim();
+      if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1) {
+        return { status: "error", output: "Error: 'startLine' must be a positive 1-based integer." };
+      }
+      startLine = Number(trimmed);
+    }
+
+    let requestedEndLine: number | undefined;
+    if (args.endLine !== undefined && args.endLine !== "") {
+      const trimmed = String(args.endLine).trim();
+      if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1) {
+        return { status: "error", output: "Error: 'endLine' must be a positive 1-based integer." };
+      }
+      requestedEndLine = Number(trimmed);
+    }
+
+    if (requestedEndLine !== undefined && requestedEndLine < startLine) {
+      return { status: "error", output: "Error: 'endLine' must be greater than or equal to 'startLine'." };
     }
 
     try {
       const content = fs.readFileSync(absolutePath, "utf8");
       const lines = content.split("\n");
+      const totalLines = lines.length;
 
-      // Handle optional line range
-      const startLine = args.startLine
-        ? Math.max(1, parseInt(args.startLine, 10))
-        : 1;
-      const endLine = args.endLine
-        ? Math.min(lines.length, parseInt(args.endLine, 10))
-        : Math.min(lines.length, 100); // Cap at 100 lines to avoid context overflow
+      if (startLine > totalLines) {
+        return {
+          status: "error",
+          output: `Error: 'startLine' (${startLine}) exceeds total line count (${totalLines}) in ${filePath}.`,
+        };
+      }
 
-      const selectedLines = lines.slice(startLine - 1, endLine);
+      const maxDefaultEnd = startLine + DEFAULT_MAX_LINES - 1;
+      const effectiveEnd = Math.min(totalLines, requestedEndLine ?? maxDefaultEnd);
+      const truncated = effectiveEnd < totalLines;
+      const selectedLines = lines.slice(startLine - 1, effectiveEnd);
+      const rangeInfo = `lines ${startLine}-${effectiveEnd} of ${totalLines}${truncated ? ", truncated" : ""}`;
 
-      return `File: ${filePath} (lines ${startLine}-${endLine} of ${lines.length})\n${"─".repeat(60)}\n${selectedLines
-        .map((line, i) => `${startLine + i}: ${line}`)
-        .join("\n")}`;
+      return {
+        status: "ok",
+        truncated,
+        output: `File: ${filePath} (${rangeInfo})\n${"─".repeat(60)}\n${selectedLines
+          .map((line, i) => `${startLine + i}: ${line}`)
+          .join("\n")}`,
+      };
     } catch (err: any) {
-      return `Error reading file: ${err.message}`;
+      return { status: "error", output: `Error reading file: ${err.message}` };
     }
   }
 }

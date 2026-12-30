@@ -38,18 +38,58 @@ export const DEFAULT_MODEL_PRIORITY = [
   "qwen/qwen3-32b",
 ];
 
+const REQUEST_TIMEOUT_MS = 120_000;
+const openRouterClients = new Map<string, OpenAI>();
+const groqClients = new Map<string, Groq>();
+
 const getApiKeys = (prefix: string): string[] => {
   const keys: string[] = [];
   if (process.env[prefix]) {
-    keys.push(...process.env[prefix]!.split(',').map(k => k.trim()).filter(Boolean));
+    keys.push(...process.env[prefix]!.split(",").map((k) => k.trim()).filter(Boolean));
   }
   for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith(`${prefix}_`) && typeof value === 'string' && value) {
-      keys.push(...value.split(',').map(k => k.trim()).filter(Boolean));
+    if (key.startsWith(`${prefix}_`) && typeof value === "string" && value) {
+      keys.push(...value.split(",").map((k) => k.trim()).filter(Boolean));
     }
   }
   return [...new Set(keys)];
 };
+
+export function hasAnyLLMApiKey(explicitGeminiKey?: string): boolean {
+  if (explicitGeminiKey || getApiKeys("GEMINI_API_KEY").length > 0) {
+    return true;
+  }
+  return getApiKeys("GROQ_API_KEY").length > 0 || getApiKeys("OPENROUTER_API_KEY").length > 0;
+}
+
+export function createGeminiClient(apiKey?: string): GoogleGenAI | null {
+  const key = apiKey || getApiKeys("GEMINI_API_KEY")[0];
+  if (!key) {
+    if (!hasAnyLLMApiKey(apiKey)) {
+      throw new Error("No LLM API key is set. Set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY.");
+    }
+    return null;
+  }
+  return new GoogleGenAI({ apiKey: key });
+}
+
+function getOpenRouterClient(apiKey: string): OpenAI {
+  let client = openRouterClients.get(apiKey);
+  if (!client) {
+    client = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey });
+    openRouterClients.set(apiKey, client);
+  }
+  return client;
+}
+
+function getGroqClient(apiKey: string): Groq {
+  let client = groqClients.get(apiKey);
+  if (!client) {
+    client = new Groq({ apiKey });
+    groqClients.set(apiKey, client);
+  }
+  return client;
+}
 
 /**
  * Shared API call utility with exponential backoff retry and dynamic model fallbacks.
@@ -58,12 +98,12 @@ const getApiKeys = (prefix: string): string[] => {
  * Used by both IntelligenceAgent (direct prompting) and BaseAgent (agent pipeline).
  *
  * Features:
- * - 120s timeout per request
+ * - 120s timeout per request with AbortController cancellation
  * - Exponential backoff on 503/429 (overloaded/rate-limited)
  * - Iterates through a configurable priority list of models
  */
 export async function generateWithRetry(
-  client: GoogleGenAI,
+  client: GoogleGenAI | null,
   prompt: string,
   options?: GenerateOptions
 ): Promise<string> {
@@ -73,9 +113,8 @@ export async function generateWithRetry(
 
   const priorityString = process.env.VORTEX_MODEL_PRIORITY;
   const models = priorityString
-    ? priorityString.split(",").map(s => s.trim()).filter(Boolean)
+    ? priorityString.split(",").map((s) => s.trim()).filter(Boolean)
     : [...DEFAULT_MODEL_PRIORITY];
-
 
   const workingModel = await LLMCacheManager.getWorkingModel();
   if (workingModel && models.includes(workingModel)) {
@@ -88,8 +127,12 @@ export async function generateWithRetry(
   for (const model of models) {
     const isGemini = model.toLowerCase().startsWith("gemini");
     const isOpenRouter = model.includes("/");
-    const provider = isGemini ? "gemini" : (isOpenRouter ? "openrouter" : "groq");
+    const provider = isGemini ? "gemini" : isOpenRouter ? "openrouter" : "groq";
 
+    const geminiKeys = isGemini ? getApiKeys("GEMINI_API_KEY") : [];
+    if (isGemini && !client && geminiKeys.length === 0) {
+      continue;
+    }
 
     let cacheInfo: ReturnType<typeof LLMCacheManager.generateCacheKey> | null = null;
     if (useCache) {
@@ -107,27 +150,33 @@ export async function generateWithRetry(
       }
     }
 
-
     let modelSuccess = false;
     let responseText = "";
     let inputTokens = 0;
     let outputTokens = 0;
 
     for (let i = 0; i < maxRetriesPerModel; i++) {
+      const controller = new AbortController();
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
       try {
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("API Request Timeout")), 120000)
-        );
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            const timeoutErr = new Error("API Request Timeout");
+            controller.abort(timeoutErr);
+            reject(timeoutErr);
+          }, REQUEST_TIMEOUT_MS);
+        });
 
         if (isGemini) {
-          const geminiKeys = getApiKeys('GEMINI_API_KEY');
           const keyToUse = geminiKeys.length > 0 ? geminiKeys[i % geminiKeys.length] : undefined;
-          const currentClient = (i > 0 && keyToUse) ? new GoogleGenAI({ apiKey: keyToUse }) : client;
+          const currentClient = (i > 0 && keyToUse) || !client ? new GoogleGenAI({ apiKey: keyToUse }) : client;
 
           const response: any = await Promise.race([
             currentClient.models.generateContent({
-              model: model,
+              model,
               contents: prompt,
+              config: { abortSignal: controller.signal },
             }),
             timeoutPromise,
           ]);
@@ -135,38 +184,44 @@ export async function generateWithRetry(
           inputTokens = response.usageMetadata?.promptTokenCount ?? 0;
           outputTokens = response.usageMetadata?.candidatesTokenCount ?? 0;
         } else if (isOpenRouter) {
-          const openRouterKeys = getApiKeys('OPENROUTER_API_KEY');
+          const openRouterKeys = getApiKeys("OPENROUTER_API_KEY");
           const keyToUse = openRouterKeys.length > 0 ? openRouterKeys[i % openRouterKeys.length] : process.env.OPENROUTER_API_KEY;
 
           if (!keyToUse) {
             throw new Error(`OPENROUTER_API_KEY not set for model ${model}`);
           }
-          const openRouterClient = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: keyToUse });
+          const openRouterClient = getOpenRouterClient(keyToUse);
           const response: any = await Promise.race([
-            openRouterClient.chat.completions.create({
-              model: model,
-              max_tokens: 4096,
-              messages: [{ role: "user", content: prompt }],
-            }),
+            openRouterClient.chat.completions.create(
+              {
+                model,
+                max_tokens: 4096,
+                messages: [{ role: "user", content: prompt }],
+              },
+              { signal: controller.signal }
+            ),
             timeoutPromise,
           ]);
           responseText = response.choices[0]?.message?.content || "";
           inputTokens = response.usage?.prompt_tokens ?? 0;
           outputTokens = response.usage?.completion_tokens ?? 0;
         } else {
-          const groqKeys = getApiKeys('GROQ_API_KEY');
+          const groqKeys = getApiKeys("GROQ_API_KEY");
           const keyToUse = groqKeys.length > 0 ? groqKeys[i % groqKeys.length] : process.env.GROQ_API_KEY;
 
           if (!keyToUse) {
             throw new Error(`GROQ_API_KEY not set for model ${model}`);
           }
-          const groqClient = new Groq({ apiKey: keyToUse });
+          const groqClient = getGroqClient(keyToUse);
           const response: any = await Promise.race([
-            groqClient.chat.completions.create({
-              model: model,
-              max_tokens: 6000,
-              messages: [{ role: "user", content: prompt }],
-            }),
+            groqClient.chat.completions.create(
+              {
+                model,
+                max_tokens: 6000,
+                messages: [{ role: "user", content: prompt }],
+              },
+              { signal: controller.signal }
+            ),
             timeoutPromise,
           ]);
           responseText = response.choices[0]?.message?.content || "";
@@ -182,7 +237,7 @@ export async function generateWithRetry(
         break;
       } catch (err: any) {
         lastError = err;
-        if (err.status === 503 || err.status === 429) {
+        if (err?.status === 503 || err?.status === 429) {
           const delay = Math.pow(2, i) * 2000;
           if (process.env.DEBUG) console.warn(`\n[${label}] API Busy (${model}). Retrying in ${delay / 1000}s...`);
           await new Promise((res) => setTimeout(res, delay));
@@ -190,9 +245,12 @@ export async function generateWithRetry(
           if (process.env.DEBUG) console.warn(`\n[${label}] Model ${model} failed/unavailable. Shifting to next...`);
           break;
         }
+      } finally {
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+        }
       }
     }
-
 
     if (modelSuccess) {
       recordLLMCall(inputTokens, outputTokens);
@@ -200,7 +258,7 @@ export async function generateWithRetry(
       if (useCache && cacheInfo) {
         await LLMCacheManager.setCache({
           key: cacheInfo.key,
-          model: model,
+          model,
           response: responseText,
           promptHash: cacheInfo.promptHash,
           contextHash: cacheInfo.contextHash,

@@ -126,7 +126,8 @@ export class MemoryService {
     query: string,
     limit: number = 5
   ): Promise<string[]> {
-    // Generate embedding for the query
+    if (limit <= 0) return [];
+
     let queryEmbedding: number[] | null = null;
     try {
       const embeddings = await this.embedder.embedChunks([
@@ -137,40 +138,59 @@ export class MemoryService {
 
     }
 
-    const allMemories = await prisma.memory.findMany({
-      select: {
-        content: true,
-        source: true,
-        type: true,
-        embedding: true,
-      },
-    });
-
-    if (allMemories.length === 0) return [];
-
-
     if (queryEmbedding) {
-      const scored = allMemories
-        .map((mem: any) => {
+      const PAGE_SIZE = 200;
+      const topK: Array<{ content: string; similarity: number }> = [];
+      let cursorId: string | undefined;
+
+      while (true) {
+        const page = await prisma.memory.findMany({
+          select: {
+            id: true,
+            content: true,
+            source: true,
+            type: true,
+            embedding: true,
+          },
+          orderBy: { id: "asc" },
+          take: PAGE_SIZE,
+          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+        });
+
+        if (page.length === 0) break;
+
+        for (const mem of page) {
           let similarity = 0;
           if (mem.embedding) {
             try {
               const memEmbedding = JSON.parse(mem.embedding) as number[];
-              similarity = cosineSimilarity(queryEmbedding!, memEmbedding);
+              similarity = cosineSimilarity(queryEmbedding, memEmbedding);
             } catch {
               // Invalid embedding
             }
           }
-          return { content: `[${mem.type}] (${mem.source}): ${mem.content}`, similarity };
-        })
-        .sort((a: any, b: any) => b.similarity - a.similarity)
-        .slice(0, limit);
 
-      return scored
-        .filter((s: any) => s.similarity > 0.3)
-        .map((s: any) => s.content);
+          if (similarity <= 0.3) continue;
+
+          if (topK.length < limit || similarity > topK[topK.length - 1]!.similarity) {
+            const formatted = `[${mem.type}] (${mem.source}): ${mem.content}`;
+            let insertAt = topK.length;
+            while (insertAt > 0 && topK[insertAt - 1]!.similarity < similarity) {
+              insertAt--;
+            }
+            topK.splice(insertAt, 0, { content: formatted, similarity });
+            if (topK.length > limit) {
+              topK.pop();
+            }
+          }
+        }
+
+        if (page.length < PAGE_SIZE) break;
+        cursorId = page[page.length - 1]!.id;
+      }
+
+      return topK.map((item) => item.content);
     }
-
 
     const recent = await prisma.memory.findMany({
       take: limit,

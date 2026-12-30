@@ -11,8 +11,23 @@ export interface CacheKeyParams {
   temperature?: number;
 }
 
+interface SessionCacheEntry {
+  value: string;
+  expiresAt: number;
+}
+
+interface WorkingModelEntry {
+  model: string;
+  expiresAt: number;
+}
+
+const MAX_SESSION_CACHE_ENTRIES = 256;
+const SESSION_CACHE_TTL_MS = 15 * 60 * 1000;
+
 export class LLMCacheManager {
-  private static sessionCache = new Map<string, Promise<string>>();
+  private static sessionCache = new Map<string, SessionCacheEntry>();
+  private static workingModel: WorkingModelEntry | null = null;
+
   /**
    * Generates a deterministic SHA-256 cache key.
    */
@@ -36,6 +51,7 @@ export class LLMCacheManager {
           model: params.model,
           promptHash,
           contextHash,
+          commitHash: params.commitHash || "",
           temperature: params.temperature || 0,
         })
       )
@@ -44,13 +60,45 @@ export class LLMCacheManager {
     return { key, promptHash, contextHash };
   }
 
+  private static getSessionEntry(key: string): string | null {
+    const entry = this.sessionCache.get(key);
+    if (!entry) return null;
+
+    if (Date.now() >= entry.expiresAt) {
+      this.sessionCache.delete(key);
+      return null;
+    }
+
+    // Refresh LRU order
+    this.sessionCache.delete(key);
+    this.sessionCache.set(key, entry);
+    return entry.value;
+  }
+
+  private static setSessionEntry(key: string, value: string): void {
+    if (this.sessionCache.has(key)) {
+      this.sessionCache.delete(key);
+    } else if (this.sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+      const oldestKey = this.sessionCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessionCache.delete(oldestKey);
+      }
+    }
+
+    this.sessionCache.set(key, {
+      value,
+      expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
+    });
+  }
+
   /**
    * Retrieves a cached response if it exists.
    * Updates lastAccessedAt and hitCount on cache hit.
    */
   public static async getCache(key: string): Promise<string | null> {
-    if (this.sessionCache.has(key)) {
-      return this.sessionCache.get(key) || null;
+    const sessionHit = this.getSessionEntry(key);
+    if (sessionHit !== null) {
+      return sessionHit;
     }
 
     try {
@@ -60,17 +108,17 @@ export class LLMCacheManager {
 
       if (!entry) return null;
 
-      // Add to session cache so we don't query DB again
-      this.sessionCache.set(key, Promise.resolve(entry.response));
+      this.setSessionEntry(key, entry.response);
 
-
-      prisma.lLMCache.update({
-        where: { key },
-        data: {
-          lastAccessedAt: new Date(),
-          hitCount: { increment: 1 },
-        },
-      }).catch((err) => console.warn("Failed to update cache stats:", err));
+      prisma.lLMCache
+        .update({
+          where: { key },
+          data: {
+            lastAccessedAt: new Date(),
+            hitCount: { increment: 1 },
+          },
+        })
+        .catch((err) => console.warn("Failed to update cache stats:", err));
 
       return entry.response;
     } catch (err) {
@@ -90,6 +138,8 @@ export class LLMCacheManager {
     contextHash: string;
     commitHash?: string;
   }): Promise<void> {
+    this.setSessionEntry(data.key, data.response);
+
     try {
       await prisma.lLMCache.upsert({
         where: { key: data.key },
@@ -107,8 +157,6 @@ export class LLMCacheManager {
         },
       });
 
-      this.sessionCache.set(data.key, Promise.resolve(data.response));
-
       this.cleanupOldCache().catch(() => {});
     } catch (err) {
       console.warn("Failed to write to LLM Cache:", err);
@@ -120,6 +168,7 @@ export class LLMCacheManager {
    */
   public static async clearCache(): Promise<void> {
     this.sessionCache.clear();
+    this.workingModel = null;
     await prisma.lLMCache.deleteMany();
   }
 
@@ -127,43 +176,22 @@ export class LLMCacheManager {
    * Gets the last successfully working model within the last 15 minutes.
    */
   public static async getWorkingModel(): Promise<string | null> {
-    try {
-      const entry = await prisma.lLMCache.findUnique({
-        where: { key: "__WORKING_MODEL__" },
-      });
-      if (!entry) return null;
-
-
-      const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
-      if (entry.lastAccessedAt < fifteenMinutesAgo) {
-        return null;
-      }
-      return entry.model;
-    } catch {
+    if (!this.workingModel) return null;
+    if (Date.now() >= this.workingModel.expiresAt) {
+      this.workingModel = null;
       return null;
     }
+    return this.workingModel.model;
   }
 
   /**
-   * Caches the successfully working model.
+   * Caches the successfully working model in memory.
    */
   public static async setWorkingModel(model: string): Promise<void> {
-    try {
-      await prisma.lLMCache.upsert({
-        where: { key: "__WORKING_MODEL__" },
-        create: {
-          key: "__WORKING_MODEL__",
-          model: model,
-          response: "",
-          promptHash: "",
-          contextHash: "",
-        },
-        update: {
-          model: model,
-          lastAccessedAt: new Date()
-        }
-      });
-    } catch {}
+    this.workingModel = {
+      model,
+      expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
+    };
   }
 
   /**
@@ -179,7 +207,6 @@ export class LLMCacheManager {
       _sum: { hitCount: true },
     });
 
-
     let storageBytes = 0;
     try {
       const fs = require("fs");
@@ -188,7 +215,7 @@ export class LLMCacheManager {
       if (fs.existsSync(dbPath)) {
         storageBytes = fs.statSync(dbPath).size;
       }
-    } catch (err) {
+    } catch {
       // ignore
     }
 
