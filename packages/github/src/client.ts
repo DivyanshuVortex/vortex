@@ -26,12 +26,12 @@ export class GithubClient {
    * Fetches review comments on a Pull Request.
    */
   async fetchPullRequestComments(owner: string, repo: string, prNumber: number): Promise<any[]> {
-    const { data } = await this.octokit.pulls.listReviewComments({
+    return this.octokit.paginate(this.octokit.pulls.listReviewComments, {
       owner,
       repo,
       pull_number: prNumber,
+      per_page: 100,
     });
-    return data;
   }
 
   /**
@@ -50,12 +50,12 @@ export class GithubClient {
    * Fetches all comments on a specific GitHub Issue.
    */
   async fetchIssueComments(owner: string, repo: string, issueNumber: number): Promise<any[]> {
-    const { data } = await this.octokit.issues.listComments({
+    return this.octokit.paginate(this.octokit.issues.listComments, {
       owner,
       repo,
       issue_number: issueNumber,
+      per_page: 100,
     });
-    return data;
   }
 }
 

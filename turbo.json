@@ -4,14 +4,34 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "inputs": ["$TURBO_DEFAULT$", ".env*"],
-      "outputs": [".next/**", "!.next/cache/**", "dist/**"]
+      "inputs": ["$TURBO_DEFAULT$", ".env*", "!dist/**"],
+      "outputs": ["dist/**"]
+    },
+    "@vortex/db#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", ".env*", "prisma/**", "!dist/**"],
+      "outputs": [
+        "dist/**",
+        "$TURBO_ROOT$/node_modules/.pnpm/@prisma+client@*/node_modules/.prisma/client/**"
+      ]
+    },
+    "@vortex-ai/cli#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", ".env*", "!dist/**", "!schema.prisma"],
+      "outputs": ["dist/**", "schema.prisma"]
     },
     "lint": {
-      "dependsOn": ["^lint"]
+      "dependsOn": ["^lint"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/eslint.config.mjs"]
     },
     "check-types": {
-      "dependsOn": ["^check-types"]
+      "dependsOn": ["^build", "^check-types"]
+    },
+    "@vortex/db#check-types": {
+      "dependsOn": ["build"]
+    },
+    "test": {
+      "dependsOn": ["^build"]
     },
     "dev": {
       "cache": false,
@@ -19,4 +39,3 @@
     }
   }
 }
-

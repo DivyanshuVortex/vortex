@@ -1,5 +1,4 @@
 import { Command } from "commander";
-import { LLMCacheManager } from "@vortex/engine";
 
 export const cacheCommand = new Command("cache")
   .description("Manage the LLM response cache");
@@ -9,6 +8,7 @@ cacheCommand
   .description("View LLM cache statistics")
   .action(async () => {
     try {
+      const { LLMCacheManager } = await import("@vortex/engine");
       const stats = await LLMCacheManager.getStats();
       console.log("\nLLM Cache Statistics\n");
       console.log(`Entries:    ${stats.entries.toLocaleString()}`);
@@ -25,6 +25,7 @@ cacheCommand
   .description("Clear all entries from the LLM cache")
   .action(async () => {
     try {
+      const { LLMCacheManager } = await import("@vortex/engine");
       await LLMCacheManager.clearCache();
       console.log("✅ LLM Cache cleared successfully.");
     } catch (err) {

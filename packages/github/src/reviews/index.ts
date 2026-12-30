@@ -15,19 +15,20 @@ export async function getPullRequestReviews(
   prNumber: number
 ): Promise<PullRequestReview[]> {
   try {
-    const response = await octokit.request(
+    const reviews = await octokit.paginate(
       "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews",
       {
         owner,
         repo,
         pull_number: prNumber,
+        per_page: 100,
       }
     );
 
-    return response.data.map((review: any) => ({
+    return reviews.map((review: any) => ({
       id: review.id,
       state: review.state,
-      author: review.user.login,
+      author: review.user?.login ?? "ghost",
       body: review.body || undefined,
       submittedAt: review.submitted_at || undefined,
     }));

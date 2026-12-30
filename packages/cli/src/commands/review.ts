@@ -69,8 +69,10 @@ export async function reviewCommand(options: any) {
     const agent = new IntelligenceAgent();
     const indexer = new Indexer();
 
-    spinner.start("Scanning repository and building indices for fresh context...");
-    await indexer.indexRepository(process.cwd());
+    if (await indexer.needsRecovery(process.cwd())) {
+      spinner.start("Recovering repository indices...");
+      await indexer.indexRepository(process.cwd());
+    }
 
     spinner.start("Extracting architectural queries from diff...");
 

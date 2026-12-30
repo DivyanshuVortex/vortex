@@ -10,19 +10,19 @@ export async function getRepositoryContributors(
   octokit: Octokit,
   owner: string,
   repo: string,
-  limit: number = 10
+  limit?: number
 ): Promise<ContributorInfo[]> {
   try {
-    const response = await octokit.request(
+    const contributors = await octokit.paginate(
       "GET /repos/{owner}/{repo}/contributors",
       {
         owner,
         repo,
-        per_page: limit,
+        per_page: 100,
       }
     );
 
-    return response.data.map((contributor: any) => ({
+    return contributors.slice(0, limit).map((contributor: any) => ({
       login: contributor.login,
       contributions: contributor.contributions,
       avatarUrl: contributor.avatar_url,

@@ -35,7 +35,7 @@ vortex config set openrouter "your_openrouter_key_here"
 vortex config list
 ```
 
-You can also use project-specific `.env` files or inline environment variables.
+You can also pass inline environment variables or an explicit `--env-file <path>` (configuration precedence: `process.env` > `~/.vortexenv` > `--env-file`; arbitrary `cwd/.env` files are not auto-loaded). Any single configured provider (`GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`) is sufficient.
 
 ### Your First Commands
 
@@ -60,7 +60,8 @@ After a query completes Vortex prints the number of LLM calls and the input and 
   - `--auto-approve`: Skip interactive prompts for file writes and shell commands.
   - `--max-steps <number>`: Maximum number of agent loop iterations (default: 30).
   - `--new-project <folder>`: Create a new project folder and initialize git before solving.
-  - `--verify [command]`: Run a verification command after completion (e.g., 'npm run check-types'). Agent will self-correct on failure.
+  - `--verify [command]`: Run a verification command (or auto-discovered repo test/typecheck scripts when `--verify` is passed without a command) before completing. Omitting `--verify` skips automatic builds.
+  - `--env-file <path>`: Load additional environment variables from a specific `.env` file without overriding existing shell variables.
 - **`vortex solve-issue --id <id>`**: Seamlessly connects GitHub issues with the Autonomous Agent. Fetches the issue, runs RAG to find relevant local code, and automatically writes the fix.
   - Accepts `--auto-approve`, `--max-steps`, and `--verify` flags just like the solve command.
 - **`vortex review --pr <id>`**: Multi-agent PR review analyzing security, architecture, and logic.
@@ -182,10 +183,12 @@ graph TD
 ## Security & Safety Boundaries
 
 Running autonomous agents on your local machine requires strict safety rails. Vortex includes:
-- **Interactive Diff Approvals**: The `solve` command will pause and ask for your permission (Y/n) before running any terminal commands or overwriting files. You can bypass this in CI pipelines with the `--auto-approve` flag.
-- **Rollback Backups**: Whenever the agent modifies a file, the original version is automatically backed up to `.vortex_backup/` to prevent data loss.
-- **Command Blacklist**: Dangerous commands like `rm`, `sudo`, `chmod`, and `chown` are instantly rejected if the agent attempts to run them.
-- **Real-Time Visuals**: See what the agent is doing with inline `git diff` outputs as files are successfully edited.
+- **Workspace Containment (`WorkspaceAccess`)**: File read, write, and edit tools enforce strict repository-root containment and reject symlink escapes.
+- **Bounded Process Execution (`ProcessRunner`)**: Subprocesses run with a 120-second default timeout, a 1 MiB output limit, process-tree cancellation, and stripped provider API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, `TAVILY_API_KEY`) by default.
+- **Interactive Diff Approvals**: `solve` pauses for confirmation before running terminal commands or overwriting files unless `--auto-approve` is passed (non-TTY runs without `--auto-approve` exit instead of hanging).
+- **Read-Before-Edit & Verification Gates**: Existing files must be read in the current run (matching on-disk SHA-1 hash) before editing, and `FINAL_ANSWER` is routed through `--verify` when verification is enabled.
+- **Review Citation Grounding**: `ReviewOrchestrator` flags findings whose cited files do not exist in the workspace (`[UNVERIFIED FILE]`) and fails explicitly if a review stage errors.
+- **Rollback Backups**: Whenever the agent modifies a file, the original version is backed up to `.vortex_backup/`.
 
 ---
 
@@ -208,6 +211,9 @@ git clone https://github.com/DivyanshuVortex/vortex.git
 cd vortex
 pnpm install
 pnpm build
+pnpm check-types
+pnpm lint
+pnpm test
 ```
 
 ## License

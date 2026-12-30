@@ -4,7 +4,11 @@
   "description": "Evaluation harness for vortex agents",
   "main": "src/runner.ts",
   "scripts": {
-    "eval": "tsx src/runner.ts"
+    "eval": "tsx src/runner.ts",
+    "build": "tsup src/runner.ts src/metrics.ts --format cjs,esm --dts",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "tsx --test src/*.test.ts"
   },
   "dependencies": {
     "@vortex/engine": "workspace:*",
@@ -13,6 +17,8 @@
   "devDependencies": {
     "@types/node": "^20.0.0",
     "tsx": "^4.16.2",
-    "typescript": "5.9.2"
+    "typescript": "5.9.2",
+    "@vortex/typescript-config": "workspace:*",
+    "tsup": "^8.0.2"
   }
 }

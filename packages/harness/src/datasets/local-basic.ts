@@ -2,6 +2,8 @@ export interface EvalTask {
   id: string;
   description: string;
   verifyCmd: string;
+  fixtures?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 export const localBasicDataset: EvalTask[] = [

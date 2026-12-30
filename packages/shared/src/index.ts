@@ -64,9 +64,10 @@ export class VortexError extends Error {
  * Parses a GitHub URL (SSH or HTTPS) to extract owner and repo.
  */
 export function parseGitHubUrl(url: string): { owner: string; repo: string } | null {
-  const match = url.match(/github\.com[:/]([^/]+)\/([^.]+)/);
-  if (match && match.length >= 3) {
-    return { owner: match[1]!, repo: match[2]! };
+  const match = url.trim().match(/^(?:https?:\/\/|ssh:\/\/git@|git@)github\.com[:/]([^/\s]+)\/([^/?#\s]+)(?:[/?#].*)?$/);
+  const repo = match?.[2]?.replace(/\.git$/, "");
+  if (match?.[1] && repo) {
+    return { owner: match[1], repo };
   }
   return null;
 }
