@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { classifyFile, loadIgnoreRules, INDEXABLE_EXTENSIONS } from "./classifier";
+import { classifyFile, loadIgnoreRules } from "./classifier";
 import { FileClassification } from "./types";
 
 /**
@@ -44,14 +44,4 @@ export async function* scanFiles(rootDir: string): AsyncGenerator<ScannedFile> {
   }
 
   yield* walk(rootDir);
-}
-
-/**
- * Legacy-compatible scanner that yields just file paths.
- * Used for backward compatibility with code that expects string paths.
- */
-export async function* scanFilePaths(rootDir: string): AsyncGenerator<string> {
-  for await (const scanned of scanFiles(rootDir)) {
-    yield scanned.path;
-  }
 }

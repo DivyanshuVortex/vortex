@@ -113,7 +113,9 @@ export abstract class BaseAgent {
 
       let response = await this.generateWithRetry(promptWithState);
 
-      console.log(`\n[Agent Debug] Raw LLM Response (Iter ${iterations}):\n${response}\n--------------------\n`);
+      if (process.env.DEBUG) {
+        console.log(`\n[Agent Debug] Raw LLM Response (Iter ${iterations}):\n${response}\n--------------------\n`);
+      }
 
       const hallucinationIndex = response.search(/\[(?:Tool Response|System)/);
       if (hallucinationIndex !== -1) {

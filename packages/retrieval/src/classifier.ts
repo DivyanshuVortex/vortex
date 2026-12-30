@@ -206,14 +206,3 @@ export function loadIgnoreRules(rootDir: string): Ignore {
 
   return ign;
 }
-
-/**
- * All extensions that the pipeline may process
- * (superset of old SUPPORTED_EXTENSIONS).
- */
-export const INDEXABLE_EXTENSIONS = new Set([
-  ...SOURCE_EXTENSIONS,
-  ...DOC_EXTENSIONS,
-  ...CONFIG_EXTENSIONS,
-  ".html", ".css", ".scss", ".less",
-]);

@@ -2,9 +2,6 @@ import {
   IntelligenceAgent,
   Indexer,
   MemoryService,
-  ToolRegistry,
-  GrepTool,
-  FileReadTool,
   formatLLMUsage,
 } from "@vortex/engine";
 import { createGithubClient } from "@vortex/github";

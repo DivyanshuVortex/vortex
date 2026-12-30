@@ -77,8 +77,8 @@ vortex solve "Refactor the authentication middleware to use JWT instead of sessi
 
 **Scenario 2: Pre-Merge Security & Architecture Review**
 ```bash
-vortex review --pr 104 --deep
-# Output: The Security Agent flags a data leak, the Architecture Agent suggests abstracting the API call, and the Synthesizer provides the exact diff to fix it.
+vortex review --pr 104
+# Output: ReviewOrchestrator analyzes security and architecture patterns, and the Synthesizer produces a unified verdict and diff recommendations.
 ```
 
 **Scenario 3: Fully Autonomously Solving a GitHub Issue**
@@ -94,11 +94,10 @@ vortex solve-issue --id 45
 Vortex runs on a sophisticated **Multi-Agent Cognitive Architecture** backed by **Hybrid RAG** (Retrieval-Augmented Generation).
 
 ### Multi-Agent System
-Instead of passing code blindly to an LLM, Vortex uses specialized agents:
-- **Security Agent**: Scans for vulnerabilities and insecure patterns.
-- **Architecture Agent**: Checks code for design consistency against your repo's existing patterns.
-- **Synthesizer Agent**: Combines outputs into an actionable, unified review.
-- **Base Agent (ReAct Loop)**: An autonomous loop that can execute file system tools, read code, search the web for missing library schemas, and run terminal commands to iteratively solve tasks.
+Instead of passing code blindly to an LLM, Vortex structures analysis around specialized stages:
+- **Review Orchestrator (`ReviewOrchestrator`)**: Runs batched security vulnerability and architectural consistency analysis against your repo's existing patterns.
+- **Synthesizer Agent (`SynthesizerAgent`)**: Combines findings into an actionable, unified review report and merge verdict.
+- **Autonomous Agent (`AutonomousAgent` / `BaseAgent`)**: An iterative state-machine loop that can execute file system tools, read code, search the web for missing library schemas, and run terminal commands to solve tasks.
 
 ### Memory & Retrieval
 Vortex utilizes a multi-layered memory architecture to maintain context without exceeding token limits or sacrificing privacy.
@@ -152,16 +151,16 @@ Vortex is engineered for speed and cost-efficiency, keeping the heavy lifting lo
 
 ## Contributing
 
-We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details on how to set up the development environment and submit pull requests.
+Contributions are welcome via pull requests.
 
 ### Development Setup
 ```bash
 git clone https://github.com/DivyanshuVortex/vortex.git
 cd vortex
-npm install
-npm run build
+pnpm install
+pnpm build
 ```
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.

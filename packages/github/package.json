@@ -10,7 +10,6 @@
     "check-types": "tsc --noEmit"
   },
   "dependencies": {
-    "dotenv": "^17.4.2",
     "@octokit/rest": "^21.0.0"
   },
   "devDependencies": {

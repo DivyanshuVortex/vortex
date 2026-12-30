@@ -1,4 +1,4 @@
-import { Indexer, IntelligenceAgent, MemoryService, ToolRegistry, GrepTool, FileReadTool, formatLLMUsage } from "@vortex/engine";
+import { Indexer, IntelligenceAgent, MemoryService, formatLLMUsage } from "@vortex/engine";
 
 export async function searchCommand(options: any) {
   const { default: ora } = await import("ora");

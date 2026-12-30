@@ -1,5 +1,4 @@
 import { GoogleGenAI } from "@google/genai";
-import { VectorStore, LocalEmbedder, BM25Index, HybridRetriever } from "@vortex/retrieval";
 import { ReviewOrchestrator } from "./agents/orchestrator";
 import { OrchestratedReview, AgentContextChunk } from "./agents/types";
 import { generateWithRetry } from "./llm";
@@ -9,8 +8,6 @@ import { Prompts } from "@vortex/shared";
 
 export class IntelligenceAgent {
   private client: GoogleGenAI;
-  private embedder: LocalEmbedder;
-  private store: VectorStore;
   private orchestrator: ReviewOrchestrator;
 
   constructor(apiKey?: string) {
@@ -19,8 +16,6 @@ export class IntelligenceAgent {
       throw new Error("GEMINI_API_KEY is not set.");
     }
     this.client = new GoogleGenAI({ apiKey: key });
-    this.embedder = new LocalEmbedder();
-    this.store = new VectorStore();
     this.orchestrator = new ReviewOrchestrator(key);
   }
 
@@ -118,25 +113,6 @@ Query: "${query}"`;
       console.warn("Failed to expand query:", err);
       return [query];
     }
-  }
-
-  /**
-   * Generates a context-aware RAG code review for a given PR diff.
-   */
-  async generateRAGReview(diff: string, chunks: any[]): Promise<string> {
-    const contextStr = chunks.map((c, i) => {
-      return `[Context Chunk ${i + 1}] File: ${c.file} | Symbol: ${c.symbolPath || 'N/A'}
-Code:
-${c.content}`;
-    }).join('\n\n---\n\n');
-
-    const prompt = Prompts.ragReview(diff, contextStr);
-
-    const result = await this.callLLM(prompt, {
-      commitHash: this.getCurrentCommitHash(),
-      retrievalContextHash: this.computeChunksHash(chunks)
-    });
-    return result || "No review generated.";
   }
 
   public async generateIssueAnalysis(issueTitle: string, issueBody: string, comments: any[], relevantContext: any[]): Promise<string> {

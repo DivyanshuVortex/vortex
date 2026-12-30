@@ -55,7 +55,7 @@ program.hook("preAction", async (thisCommand, actionCommand) => {
   }
 
   const cmdName = actionCommand.name();
-  if (['solve', 'solve-issue', 'review', 'suggest', 'analyze', 'search'].includes(cmdName)) {
+  if (['solve', 'solve-issue', 'review', 'search'].includes(cmdName)) {
     const { default: ora } = await import("ora");
     const { default: chalk } = await import("chalk");
     
@@ -103,7 +103,6 @@ program
   .command("review")
   .description("Review your changes using repository intelligence and historical PR patterns")
   .option("--pr <number>", "Pull request number", Number)
-  .option("--deep", "Enable deep review analysis")
   .option("--no-cache", "Disable LLM response caching")
   .action(reviewCommand);
 

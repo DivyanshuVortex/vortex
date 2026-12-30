@@ -298,7 +298,6 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
 
     spinner.stop();
     const isIncomplete = (result as any).verdict === 'INCOMPLETE' || (result as any).state?.verdict === 'INCOMPLETE';
-    const isComplete = !isIncomplete;
 
     if (isIncomplete) {
       console.log(`\n  ${chalk.red('✖')} Task incomplete  ·  stopped or failed`);
