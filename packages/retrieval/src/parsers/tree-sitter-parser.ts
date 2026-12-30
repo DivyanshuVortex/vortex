@@ -326,6 +326,14 @@ class TreeSitterParser implements LanguageParser {
           return; // Don't recurse into class body again
         }
 
+        if (node.type === "namespace_definition") {
+          const bodyNode = node.childForFieldName("body") || node;
+          for (let i = 0; i < bodyNode.childCount; i++) {
+            this.visitNode(bodyNode.child(i), filePath, chunks, symbolPath, chunk.id);
+          }
+          return;
+        }
+
         return; // Don't recurse into extracted functions
       }
     }

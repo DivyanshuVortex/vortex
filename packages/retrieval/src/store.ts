@@ -1,4 +1,5 @@
-import { prisma } from "@vortex/db";
+import { prisma, type PrismaClient } from "@vortex/db";
+import { dbChunkToChunk } from "./chunk-mapper";
 import { Chunk, ChunkKind } from "./chunker";
 import { RetrievalResult } from "./types";
 import * as path from "path";
@@ -46,7 +47,7 @@ export class VectorStore {
   private maxElements: number;
   private indexDirty: boolean = false;
 
-  constructor(dimensions: number = DEFAULT_DIMENSIONS) {
+  constructor(dimensions: number = DEFAULT_DIMENSIONS, private readonly db: PrismaClient = prisma) {
     this.dimensions = dimensions;
     this.maxElements = DEFAULT_MAX_ELEMENTS;
   }
@@ -104,9 +105,9 @@ export class VectorStore {
     }
 
     // DB upsert via Prisma transaction
-    await prisma.$transaction(
+    await this.db.$transaction(
       chunks.map((chunk, i) =>
-        prisma.chunk.upsert({
+        this.db.chunk.upsert({
           where: { id: chunk.id },
           update: {
             file: chunk.file,
@@ -115,6 +116,7 @@ export class VectorStore {
             symbolPath: chunk.symbolPath,
             kind: chunk.kind,
             parent: chunk.parent || null,
+            parentId: chunk.parentId || null,
             isExported: chunk.isExported,
             isAsync: chunk.isAsync,
             signature: chunk.signature || null,
@@ -133,6 +135,7 @@ export class VectorStore {
             symbolPath: chunk.symbolPath,
             kind: chunk.kind,
             parent: chunk.parent || null,
+            parentId: chunk.parentId || null,
             isExported: chunk.isExported,
             isAsync: chunk.isAsync,
             signature: chunk.signature || null,
@@ -207,42 +210,51 @@ export class VectorStore {
     limit: number,
     filter?: SearchFilter
   ): Promise<RetrievalResult[]> {
-    // Over-fetch to account for filtering
-    const fetchLimit = filter ? this.labelToId.size : limit;
+    if (limit <= 0) return [];
+
+    const fetchLimit = filter
+      ? Math.min(this.labelToId.size, Math.max(limit * 5, 100))
+      : Math.min(this.labelToId.size, limit);
+
+    if (fetchLimit <= 0) return [];
 
     const result = this.hnswIndex.searchKnn(queryEmbedding, fetchLimit);
-    const chunkIds: string[] = [];
+    const candidates: Array<{ id: string; distance: number }> = [];
 
-    for (const label of result.neighbors) {
+    for (let i = 0; i < result.neighbors.length; i++) {
+      const label = result.neighbors[i];
       const id = this.labelToId.get(label);
-      if (id) chunkIds.push(id);
+      if (!id) continue;
+      candidates.push({
+        id,
+        distance: result.distances[i] ?? 1,
+      });
     }
 
-    if (chunkIds.length === 0) return [];
+    if (candidates.length === 0) return [];
 
-    // Fetch chunks from DB
+    const chunkIds = candidates.map((c) => c.id);
     const whereClause: any = { id: { in: chunkIds } };
     if (filter?.file) whereClause.file = filter.file;
     if (filter?.kind) whereClause.kind = filter.kind;
 
-    const dbChunks = await prisma.chunk.findMany({ where: whereClause });
+    const dbChunks = await this.db.chunk.findMany({ where: whereClause });
     const chunkMap = new Map(dbChunks.map((c: any) => [c.id, c]));
 
     const results: RetrievalResult[] = [];
-    for (let i = 0; i < chunkIds.length && results.length < limit; i++) {
-      const id = chunkIds[i]!;
-      const dbChunk = chunkMap.get(id);
+    for (const candidate of candidates) {
+      if (results.length >= limit) break;
+      const dbChunk = chunkMap.get(candidate.id);
       if (!dbChunk) continue;
 
-      const chunk = this.dbChunkToChunk(dbChunk);
-      const distance = result.distances[i] ?? 1;
-      // hnswlib cosine distance = 1 - cosine_similarity
-      const similarity = 1 - distance;
+      const chunk = dbChunkToChunk(dbChunk);
+      const similarity = 1 - candidate.distance;
 
       results.push({
         chunk,
         score: similarity,
         source: "vector",
+        rank: results.length + 1,
       });
     }
 
@@ -257,41 +269,78 @@ export class VectorStore {
     limit: number,
     filter?: SearchFilter
   ): Promise<RetrievalResult[]> {
+    if (limit <= 0) return [];
+
     const whereClause: any = {};
     if (filter?.file) whereClause.file = filter.file;
     if (filter?.kind) whereClause.kind = filter.kind;
 
-    const dbChunks = await prisma.chunk.findMany({
-      where: whereClause,
-    });
+    const PAGE_SIZE = 500;
+    const topK: Array<{ id: string; similarity: number }> = [];
+    let cursorId: string | undefined;
 
-    if (dbChunks.length === 0) return [];
+    while (true) {
+      const page = await this.db.chunk.findMany({
+        where: whereClause,
+        select: { id: true, embedding: true, file: true, kind: true },
+        orderBy: { id: "asc" },
+        take: PAGE_SIZE,
+        ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+      });
 
-    const scored = dbChunks.map((dbChunk: any) => {
-      let similarity = -1;
-      if (dbChunk.embedding) {
-        try {
-          const chunkEmbedding = parseStoredEmbedding(dbChunk.embedding);
-          if (chunkEmbedding) similarity = cosineSimilarity(queryEmbedding, chunkEmbedding);
-        } catch {
-          // Invalid embedding
+      if (page.length === 0) break;
+
+      for (const row of page) {
+        let similarity = -1;
+        if (row.embedding) {
+          try {
+            const chunkEmbedding = parseStoredEmbedding(row.embedding);
+            if (chunkEmbedding) similarity = cosineSimilarity(queryEmbedding, chunkEmbedding);
+          } catch {
+            // Invalid embedding
+          }
+        }
+
+        if (topK.length < limit || similarity > topK[topK.length - 1]!.similarity) {
+          let insertAt = topK.length;
+          while (insertAt > 0 && topK[insertAt - 1]!.similarity < similarity) {
+            insertAt--;
+          }
+          topK.splice(insertAt, 0, { id: row.id, similarity });
+          if (topK.length > limit) {
+            topK.pop();
+          }
         }
       }
-      return { chunk: this.dbChunkToChunk(dbChunk), similarity };
+
+      if (page.length < PAGE_SIZE) break;
+      cursorId = page[page.length - 1]!.id;
+    }
+
+    if (topK.length === 0) return [];
+
+    const dbChunks = await this.db.chunk.findMany({
+      where: { id: { in: topK.map((item) => item.id) } },
     });
+    const chunkMap = new Map(dbChunks.map((c: any) => [c.id, c]));
 
-    scored.sort((a, b) => b.similarity - a.similarity);
+    const results: RetrievalResult[] = [];
+    for (const item of topK) {
+      const dbChunk = chunkMap.get(item.id);
+      if (!dbChunk) continue;
+      results.push({
+        chunk: dbChunkToChunk(dbChunk),
+        score: item.similarity,
+        source: "vector" as const,
+        rank: results.length + 1,
+      });
+    }
 
-    return scored.slice(0, limit).map((item, rank) => ({
-      chunk: item.chunk,
-      score: item.similarity,
-      source: "vector" as const,
-      rank: rank + 1,
-    }));
+    return results;
   }
 
   public async getIdsByFile(file: string): Promise<string[]> {
-    const chunks = await prisma.chunk.findMany({
+    const chunks = await this.db.chunk.findMany({
       where: { file },
       select: { id: true },
     });
@@ -321,33 +370,104 @@ export class VectorStore {
       this.indexDirty = true;
     }
 
-    for (const id of ids) {
-      await prisma.$executeRaw`
-        DELETE FROM "ChunkDependency"
-        WHERE "sourceChunkId" = ${id} OR "targetChunkId" = ${id}
-      `;
+    const DELETE_BATCH_SIZE = 200;
+    for (let i = 0; i < ids.length; i += DELETE_BATCH_SIZE) {
+      const batch = ids.slice(i, i + DELETE_BATCH_SIZE);
+      await this.db.$transaction([
+        this.db.chunkDependency.deleteMany({
+          where: {
+            OR: [
+              { sourceChunkId: { in: batch } },
+              { targetChunkId: { in: batch } },
+            ],
+          },
+        }),
+        this.db.chunk.deleteMany({
+          where: { id: { in: batch } },
+        }),
+      ]);
     }
-    await prisma.chunk.deleteMany({ where: { id: { in: ids } } });
   }
 
   private async refreshDependencyEdges(chunks: Chunk[]): Promise<void> {
-    for (const chunk of chunks) {
-      await prisma.$executeRaw`DELETE FROM "ChunkDependency" WHERE "sourceChunkId" = ${chunk.id}`;
+    if (chunks.length === 0) return;
 
-      for (const dependencyName of chunk.dependencies) {
-        const targets = await prisma.$queryRaw<Array<{ id: string }>>`
-          SELECT "id" FROM "Chunk"
-          WHERE "name" = ${dependencyName} OR "symbolPath" = ${dependencyName}
-        `;
+    const BATCH_SIZE = 200;
+    const chunkIds = chunks.map((chunk) => chunk.id);
+    const uniqueDepNames = Array.from(
+      new Set(chunks.flatMap((chunk) => chunk.dependencies))
+    );
 
-        for (const target of targets) {
-          if (target.id === chunk.id) continue;
-          await prisma.$executeRaw`
-            INSERT OR IGNORE INTO "ChunkDependency" ("sourceChunkId", "targetChunkId", "dependencyName")
-            VALUES (${chunk.id}, ${target.id}, ${dependencyName})
-          `;
+    const targetsByDep = new Map<string, Set<string>>();
+    for (let i = 0; i < uniqueDepNames.length; i += BATCH_SIZE) {
+      const depBatch = uniqueDepNames.slice(i, i + BATCH_SIZE);
+      const targets = await this.db.chunk.findMany({
+        where: {
+          OR: [
+            { name: { in: depBatch } },
+            { symbolPath: { in: depBatch } },
+          ],
+        },
+        select: { id: true, name: true, symbolPath: true },
+      });
+
+      for (const target of targets) {
+        for (const key of [target.name, target.symbolPath]) {
+          let set = targetsByDep.get(key);
+          if (!set) {
+            set = new Set<string>();
+            targetsByDep.set(key, set);
+          }
+          set.add(target.id);
         }
       }
+    }
+
+    const edges: Array<{
+      sourceChunkId: string;
+      targetChunkId: string;
+      dependencyName: string;
+    }> = [];
+    const seenPairs = new Set<string>();
+
+    for (const chunk of chunks) {
+      for (const dependencyName of chunk.dependencies) {
+        const targetIds = targetsByDep.get(dependencyName);
+        if (!targetIds) continue;
+        for (const targetId of targetIds) {
+          if (targetId === chunk.id) continue;
+          const pairKey = `${chunk.id}\0${targetId}`;
+          if (seenPairs.has(pairKey)) continue;
+          seenPairs.add(pairKey);
+          edges.push({
+            sourceChunkId: chunk.id,
+            targetChunkId: targetId,
+            dependencyName,
+          });
+        }
+      }
+    }
+
+    const operations: any[] = [];
+    for (let i = 0; i < chunkIds.length; i += BATCH_SIZE) {
+      const idBatch = chunkIds.slice(i, i + BATCH_SIZE);
+      operations.push(
+        this.db.chunkDependency.deleteMany({
+          where: { sourceChunkId: { in: idBatch } },
+        })
+      );
+    }
+    for (let i = 0; i < edges.length; i += BATCH_SIZE) {
+      const edgeBatch = edges.slice(i, i + BATCH_SIZE);
+      operations.push(
+        this.db.chunkDependency.createMany({
+          data: edgeBatch,
+        })
+      );
+    }
+
+    if (operations.length > 0) {
+      await this.db.$transaction(operations);
     }
   }
 
@@ -364,20 +484,16 @@ export class VectorStore {
       ? path.join(rootDir, HNSW_MAP_FILE)
       : HNSW_MAP_FILE;
 
-    try {
-      const indexTempPath = `${indexPath}.tmp`;
-      const mapTempPath = `${mapPath}.tmp`;
-      this.hnswIndex.writeIndexSync(indexTempPath);
-      fs.writeFileSync(
-        mapTempPath,
-        JSON.stringify(Array.from({ length: this.nextLabel }, (_, label) => this.labelToId.get(label) ?? null)),
-      );
-      fs.renameSync(indexTempPath, indexPath);
-      fs.renameSync(mapTempPath, mapPath);
-      this.indexDirty = false;
-    } catch (err) {
-      console.warn("[VectorStore] Failed to save HNSW index:", err);
-    }
+    const indexTempPath = `${indexPath}.tmp`;
+    const mapTempPath = `${mapPath}.tmp`;
+    this.hnswIndex.writeIndexSync(indexTempPath);
+    fs.writeFileSync(
+      mapTempPath,
+      JSON.stringify(Array.from({ length: this.nextLabel }, (_, label) => this.labelToId.get(label) ?? null)),
+    );
+    fs.renameSync(indexTempPath, indexPath);
+    fs.renameSync(mapTempPath, mapPath);
+    this.indexDirty = false;
   }
 
   /**
@@ -386,7 +502,7 @@ export class VectorStore {
   public async rebuildHnswFromDB(): Promise<number> {
     if (!hnswAvailable || !HierarchicalNSW) return 0;
 
-    const allChunks = await prisma.chunk.findMany({
+    const allChunks = await this.db.chunk.findMany({
       select: { id: true, embedding: true },
       orderBy: { id: "asc" },
     });
@@ -422,41 +538,22 @@ export class VectorStore {
    * Get total number of chunks in the database.
    */
   public async getChunkCount(): Promise<number> {
-    return prisma.chunk.count();
+    return this.db.chunk.count();
   }
 
   /**
    * Load all chunks from DB (used for BM25 recovery).
    */
   public async loadAllChunks(): Promise<Chunk[]> {
-    const dbChunks = await prisma.chunk.findMany();
-    return dbChunks.map((c: any) => this.dbChunkToChunk(c));
+    const dbChunks = await this.db.chunk.findMany();
+    return dbChunks.map((c: any) => dbChunkToChunk(c));
   }
 
   // ─────────────────────────────────────────────
   // Internal helpers
   // ─────────────────────────────────────────────
 
-  private dbChunkToChunk(dbChunk: any): Chunk {
-    return {
-      id: dbChunk.id,
-      file: dbChunk.file,
-      language: dbChunk.language,
-      name: dbChunk.name,
-      symbolPath: dbChunk.symbolPath,
-      kind: dbChunk.kind as ChunkKind,
-      parent: dbChunk.parent || undefined,
-      parentId: dbChunk.parentId || undefined,
-      isExported: dbChunk.isExported,
-      isAsync: dbChunk.isAsync,
-      signature: dbChunk.signature || undefined,
-      dependencies: JSON.parse(dbChunk.dependencies) as string[],
-      startLine: dbChunk.startLine,
-      endLine: dbChunk.endLine,
-      hash: dbChunk.hash,
-      content: dbChunk.content,
-    };
-  }
+
 }
 
 // ─────────────────────────────────────────────

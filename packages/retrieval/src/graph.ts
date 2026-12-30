@@ -1,5 +1,6 @@
-import { prisma } from "@vortex/db";
-import { Chunk, ChunkKind } from "./chunker";
+import { prisma, type PrismaClient } from "@vortex/db";
+import { dbChunkToChunk } from "./chunk-mapper";
+import { Chunk } from "./chunker";
 import { ScoredChunk } from "./types";
 
 // ─────────────────────────────────────────────
@@ -16,6 +17,8 @@ const PARENT_CHILD_SCORE = 0.8;
 const SIBLING_SCORE = 0.4;
 
 export class GraphRetriever {
+  constructor(private readonly db: PrismaClient = prisma) {}
+
   /**
    * Retrieves dependency and dependent neighbors for given chunks.
    * Scores neighbors based on relationship type and distance
@@ -48,17 +51,17 @@ export class GraphRetriever {
 
     if (focalDeps.size > 0) {
       const sourceIds = Array.from(focalIds);
-      const targetIds = new Set<string>();
-      for (const sourceId of sourceIds) {
-        const edges = await prisma.$queryRaw<Array<{ targetChunkId: string }>>`
-          SELECT "targetChunkId" FROM "ChunkDependency" WHERE "sourceChunkId" = ${sourceId}
-        `;
-        edges.forEach(edge => targetIds.add(edge.targetChunkId));
-      }
-      const dependencies = await prisma.chunk.findMany({
-        where: { id: { in: Array.from(targetIds) } },
-        take: effectiveMax * 2,
+      const edges = await this.db.chunkDependency.findMany({
+        where: { sourceChunkId: { in: sourceIds } },
+        select: { targetChunkId: true },
       });
+      const targetIds = Array.from(new Set(edges.map(edge => edge.targetChunkId)));
+      const dependencies = targetIds.length > 0
+        ? await this.db.chunk.findMany({
+            where: { id: { in: targetIds } },
+            take: effectiveMax * 2,
+          })
+        : [];
 
       for (const dbChunk of dependencies) {
         if (focalIds.has(dbChunk.id)) continue;
@@ -71,18 +74,18 @@ export class GraphRetriever {
 
     // ── 2. Reverse dependencies (chunks that call our focals) ──
     if (chunks.length > 0) {
-      const dependentIds = new Set<string>();
-      for (const targetId of focalIds) {
-        const edges = await prisma.$queryRaw<Array<{ sourceChunkId: string }>>`
-          SELECT "sourceChunkId" FROM "ChunkDependency" WHERE "targetChunkId" = ${targetId}
-        `;
-        edges.forEach(edge => dependentIds.add(edge.sourceChunkId));
-      }
-
-      const dependents = await prisma.chunk.findMany({
-        where: { id: { in: Array.from(dependentIds) } },
-        take: effectiveMax * 2,
+      const reverseEdges = await this.db.chunkDependency.findMany({
+        where: { targetChunkId: { in: Array.from(focalIds) } },
+        select: { sourceChunkId: true },
       });
+      const dependentIds = Array.from(new Set(reverseEdges.map(edge => edge.sourceChunkId)));
+
+      const dependents = dependentIds.length > 0
+        ? await this.db.chunk.findMany({
+            where: { id: { in: dependentIds } },
+            take: effectiveMax * 2,
+          })
+        : [];
 
       for (const dbChunk of dependents) {
         if (focalIds.has(dbChunk.id)) continue;
@@ -99,7 +102,7 @@ export class GraphRetriever {
 
     if (parentIds.length > 0) {
       // Get parent chunks
-      const parents = await prisma.chunk.findMany({
+      const parents = await this.db.chunk.findMany({
         where: { id: { in: parentIds } },
         take: effectiveMax,
       });
@@ -120,7 +123,7 @@ export class GraphRetriever {
         // Use a simple query — parentId may not be in schema yet
         const focalNames = chunks.map(c => c.name).filter(Boolean);
         if (focalNames.length > 0) {
-          const children = await prisma.chunk.findMany({
+          const children = await this.db.chunk.findMany({
             where: { parent: { in: focalNames } },
             take: effectiveMax,
           });
@@ -141,7 +144,7 @@ export class GraphRetriever {
     // ── 4. Same-file siblings (lower priority) ──
     const focalFiles = Array.from(new Set(chunks.map(c => c.file)));
     if (focalFiles.length > 0 && neighborMap.size < effectiveMax) {
-      const siblings = await prisma.chunk.findMany({
+      const siblings = await this.db.chunk.findMany({
         where: { file: { in: focalFiles } },
         take: effectiveMax * 2,
       });
@@ -160,7 +163,7 @@ export class GraphRetriever {
       .slice(0, effectiveMax);
 
     return sorted.map(({ dbChunk, score }) => ({
-      chunk: this.dbChunkToChunk(dbChunk),
+      chunk: dbChunkToChunk(dbChunk),
       score,
       source: "graph" as const,
     }));
@@ -172,7 +175,10 @@ export class GraphRetriever {
 
   /** Generates Mermaid JS dependency graph. */
   public async generateMermaidGraph(file?: string, detailed?: boolean): Promise<string> {
-    const allDbChunks = await prisma.chunk.findMany({
+    const MAX_GRAPH_NODES = 200;
+    const MAX_GRAPH_EDGES = 500;
+
+    const allDbChunks = await this.db.chunk.findMany({
       select: {
         id: true,
         file: true,
@@ -186,6 +192,25 @@ export class GraphRetriever {
       ...c,
       dependencies: JSON.parse(c.dependencies) as string[],
     }));
+
+    const chunkBySymbol = new Map<string, (typeof chunks)[number]>();
+    const dependentsBySymbol = new Map<string, Array<(typeof chunks)[number]>>();
+    for (const chunk of chunks) {
+      if (chunk.symbolPath && !chunkBySymbol.has(chunk.symbolPath)) {
+        chunkBySymbol.set(chunk.symbolPath, chunk);
+      }
+      if (chunk.name && !chunkBySymbol.has(chunk.name)) {
+        chunkBySymbol.set(chunk.name, chunk);
+      }
+      for (const dep of chunk.dependencies) {
+        let list = dependentsBySymbol.get(dep);
+        if (!list) {
+          list = [];
+          dependentsBySymbol.set(dep, list);
+        }
+        list.push(chunk);
+      }
+    }
 
     const isDetailed = detailed || !!file;
     const sanitize = (str: string) => str.replace(/[^a-zA-Z0-9_]/g, "_");
@@ -201,7 +226,8 @@ export class GraphRetriever {
 
     if (!isDetailed) {
       let mermaid = "flowchart LR\n";
-      const files = Array.from(new Set(chunks.map(c => c.file))).sort();
+      const files = Array.from(new Set(chunks.map(c => c.file))).sort().slice(0, MAX_GRAPH_NODES);
+      const includedFiles = new Set(files);
 
       let commonPrefix: string = files.length > 0 ? files[0]! : "";
       for (const f of files) {
@@ -226,7 +252,7 @@ export class GraphRetriever {
       for (const f of files) {
         const relPath = f.replace(commonPrefix, "");
         const parts = relPath.split("/");
-        const fileName = parts.pop()!;
+        parts.pop();
 
         let current = rootNode;
         for (const dir of parts) {
@@ -253,9 +279,9 @@ export class GraphRetriever {
           result += `${indent}end\n`;
         }
 
-        for (const file of node.files) {
-          const shortFile = file.split("/").pop() || file;
-          const fileId = getId(file);
+        for (const filePath of node.files) {
+          const shortFile = filePath.split("/").pop() || filePath;
+          const fileId = getId(filePath);
           result += `${indent}  ${fileId}["${shortFile}"]\n`;
           result += `${indent}  style ${fileId} fill:#34495E,stroke:#BDC3C7,stroke-width:1px,color:#fff,rx:3,ry:3\n`;
         }
@@ -268,11 +294,14 @@ export class GraphRetriever {
       const writtenEdges = new Set<string>();
 
       for (const chunk of chunks) {
+        if (writtenEdges.size >= MAX_GRAPH_EDGES) break;
+        if (!includedFiles.has(chunk.file)) continue;
         const callerFileId = getId(chunk.file);
 
         for (const dep of chunk.dependencies) {
-          const callee = chunks.find(c => c.name === dep || c.symbolPath === dep);
-          if (callee && callee.file !== chunk.file) {
+          if (writtenEdges.size >= MAX_GRAPH_EDGES) break;
+          const callee = chunkBySymbol.get(dep);
+          if (callee && callee.file !== chunk.file && includedFiles.has(callee.file)) {
             const calleeFileId = getId(callee.file);
             const edgeKey = `${callerFileId}->${calleeFileId}`;
 
@@ -294,35 +323,37 @@ export class GraphRetriever {
     const targetNodes = new Set<string>();
 
     if (file) {
-      for (const chunk of chunks) {
-        if (chunk.file.includes(file)) {
-          targetNodes.add(chunk.id);
-        }
+      const initialTargets = chunks.filter(c => c.file.includes(file));
+      for (const chunk of initialTargets) {
+        if (targetNodes.size >= MAX_GRAPH_NODES) break;
+        targetNodes.add(chunk.id);
       }
 
-      for (const chunk of chunks) {
-        if (targetNodes.has(chunk.id)) {
-          for (const dep of chunk.dependencies) {
-            const depMatch = chunks.find(c => c.name === dep || c.symbolPath === dep);
-            if (depMatch) {
-              targetNodes.add(depMatch.id);
-            }
-          }
-        } else {
-          const dependsOnTarget = chunk.dependencies.some(dep =>
-            Array.from(targetNodes).some(targetId => {
-              const tc = chunks.find(c => c.id === targetId);
-              return tc && (tc.name === dep || tc.symbolPath === dep);
-            })
-          );
-          if (dependsOnTarget) {
-            targetNodes.add(chunk.id);
+      for (const chunk of initialTargets) {
+        if (targetNodes.size >= MAX_GRAPH_NODES) break;
+        for (const dep of chunk.dependencies) {
+          const depMatch = chunkBySymbol.get(dep);
+          if (depMatch) {
+            targetNodes.add(depMatch.id);
+            if (targetNodes.size >= MAX_GRAPH_NODES) break;
           }
         }
+        for (const key of [chunk.name, chunk.symbolPath]) {
+          if (!key) continue;
+          for (const caller of dependentsBySymbol.get(key) ?? []) {
+            targetNodes.add(caller.id);
+            if (targetNodes.size >= MAX_GRAPH_NODES) break;
+          }
+          if (targetNodes.size >= MAX_GRAPH_NODES) break;
+        }
+      }
+    } else {
+      for (const chunk of chunks.slice(0, MAX_GRAPH_NODES)) {
+        targetNodes.add(chunk.id);
       }
     }
 
-    const isNodeIncluded = (id: string) => !file || targetNodes.has(id);
+    const isNodeIncluded = (id: string) => targetNodes.has(id);
 
     let mermaid = "flowchart LR\n";
 
@@ -357,12 +388,14 @@ export class GraphRetriever {
     const writtenEdges = new Set<string>();
 
     for (const chunk of chunks) {
+      if (writtenEdges.size >= MAX_GRAPH_EDGES) break;
       if (!isNodeIncluded(chunk.id)) continue;
 
       const callerId = sanitize(chunk.symbolPath || chunk.name || chunk.id);
 
       for (const dep of chunk.dependencies) {
-        const callee = chunks.find(c => c.name === dep || c.symbolPath === dep);
+        if (writtenEdges.size >= MAX_GRAPH_EDGES) break;
+        const callee = chunkBySymbol.get(dep);
         if (callee && isNodeIncluded(callee.id)) {
           const calleeId = sanitize(callee.symbolPath || callee.name || callee.id);
           const edgeKey = `${callerId}->${calleeId}`;
@@ -380,7 +413,10 @@ export class GraphRetriever {
 
   /** Generates ASCII tree dependency visualization. */
   public async generateAsciiTree(file?: string): Promise<string> {
-    const allDbChunks = await prisma.chunk.findMany({
+    const MAX_TREE_FILES = 100;
+    const MAX_TREE_CHUNKS_PER_FILE = 50;
+
+    const allDbChunks = await this.db.chunk.findMany({
       select: {
         id: true,
         file: true,
@@ -397,13 +433,19 @@ export class GraphRetriever {
 
     if (!file) {
       let tree = "📦 Project Dependencies\n";
-      const files = Array.from(new Set(chunks.map(c => c.file))).sort();
+      const chunksByFile = new Map<string, Array<(typeof chunks)[number]>>();
+      for (const chunk of chunks) {
+        const list = chunksByFile.get(chunk.file) ?? [];
+        list.push(chunk);
+        chunksByFile.set(chunk.file, list);
+      }
+      const files = Array.from(chunksByFile.keys()).sort().slice(0, MAX_TREE_FILES);
 
       files.forEach((f, i) => {
         const isLastFile = i === files.length - 1;
         tree += isLastFile ? `└── 📄 ${f.split("/").pop()}\n` : `├── 📄 ${f.split("/").pop()}\n`;
 
-        const fileChunks = chunks.filter(c => c.file === f);
+        const fileChunks = (chunksByFile.get(f) ?? []).slice(0, MAX_TREE_CHUNKS_PER_FILE);
         fileChunks.forEach((c, j) => {
           const isLastChunk = j === fileChunks.length - 1;
           const prefix = isLastFile ? "    " : "│   ";
@@ -413,7 +455,26 @@ export class GraphRetriever {
       return tree;
     }
 
-    const targetNodes = chunks.filter(c => c.file.includes(file));
+    const chunkBySymbol = new Map<string, (typeof chunks)[number]>();
+    const dependentsBySymbol = new Map<string, Array<(typeof chunks)[number]>>();
+    for (const chunk of chunks) {
+      if (chunk.symbolPath && !chunkBySymbol.has(chunk.symbolPath)) {
+        chunkBySymbol.set(chunk.symbolPath, chunk);
+      }
+      if (chunk.name && !chunkBySymbol.has(chunk.name)) {
+        chunkBySymbol.set(chunk.name, chunk);
+      }
+      for (const dep of chunk.dependencies) {
+        let list = dependentsBySymbol.get(dep);
+        if (!list) {
+          list = [];
+          dependentsBySymbol.set(dep, list);
+        }
+        list.push(chunk);
+      }
+    }
+
+    const targetNodes = chunks.filter(c => c.file.includes(file)).slice(0, MAX_TREE_CHUNKS_PER_FILE);
     if (targetNodes.length === 0) return `No chunks found for file: ${file}`;
 
     const shortFile = targetNodes[0]!.file.split("/").pop() || file;
@@ -427,12 +488,17 @@ export class GraphRetriever {
       const prefix = isLastTarget ? "    " : "│   ";
 
       const dependencies = target.dependencies
-        .map(dep => chunks.find(c => c.name === dep || c.symbolPath === dep))
-        .filter(Boolean) as any[];
+        .map(dep => chunkBySymbol.get(dep))
+        .filter(Boolean) as Array<(typeof chunks)[number]>;
 
-      const dependents = chunks.filter(c =>
-        c.dependencies.some(dep => dep === target.name || dep === target.symbolPath)
-      );
+      const dependentSet = new Map<string, (typeof chunks)[number]>();
+      for (const key of [target.name, target.symbolPath]) {
+        if (!key) continue;
+        for (const d of dependentsBySymbol.get(key) ?? []) {
+          dependentSet.set(d.id, d);
+        }
+      }
+      const dependents = Array.from(dependentSet.values());
 
       tree += prefix + `├── Dependencies (${dependencies.length})\n`;
       dependencies.forEach((d, j) => {
@@ -454,24 +520,5 @@ export class GraphRetriever {
   // Internal
   // ─────────────────────────────────────────────
 
-  private dbChunkToChunk(dbChunk: any): Chunk {
-    return {
-      id: dbChunk.id,
-      file: dbChunk.file,
-      language: dbChunk.language,
-      name: dbChunk.name,
-      symbolPath: dbChunk.symbolPath,
-      kind: dbChunk.kind as ChunkKind,
-      parent: dbChunk.parent || undefined,
-      parentId: dbChunk.parentId || undefined,
-      isExported: dbChunk.isExported,
-      isAsync: dbChunk.isAsync,
-      signature: dbChunk.signature || undefined,
-      dependencies: JSON.parse(dbChunk.dependencies) as string[],
-      startLine: dbChunk.startLine,
-      endLine: dbChunk.endLine,
-      hash: dbChunk.hash,
-      content: dbChunk.content,
-    };
-  }
+
 }

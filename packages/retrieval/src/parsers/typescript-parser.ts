@@ -153,11 +153,12 @@ export class TypeScriptParser implements LanguageParser {
     function createChunk(params: {
       node: ts.Node;
       contentNode?: ts.Node;
+      exportNode?: ts.Node;
       name: string;
       parent?: string;
       parentId?: string;
     }) {
-      const { node, contentNode, name, parent, parentId } = params;
+      const { node, contentNode, exportNode, name, parent, parentId } = params;
       const actualContentNode = contentNode ?? node;
 
       const content = actualContentNode.getText(sourceFile);
@@ -189,7 +190,7 @@ export class TypeScriptParser implements LanguageParser {
         kind,
         parent,
         parentId,
-        isExported: isExported(node),
+        isExported: isExported(exportNode ?? node),
         isAsync,
         signature,
         dependencies: extractDependencies(node),
@@ -260,9 +261,16 @@ export class TypeScriptParser implements LanguageParser {
         }
 
         if (isFunctionLike && initializer) {
+          const exportNode =
+            ts.isVariableDeclarationList(node.parent) &&
+            ts.isVariableStatement(node.parent.parent)
+              ? node.parent.parent
+              : node;
+
           createChunk({
             node: initializer,
             contentNode: node,
+            exportNode,
             name: node.name.getText(sourceFile),
             parent: parentSymbol,
             parentId: parentChunkId,

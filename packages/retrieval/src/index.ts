@@ -15,3 +15,5 @@ export * from "./ranking";
 export * from "./retriever-dependencies";
 export { getParserRegistry, resetParserRegistry } from "./parsers/parser-registry";
 export type { LanguageParser } from "./parsers/parser-registry";
+
+export { dbChunkToChunk } from "./chunk-mapper";

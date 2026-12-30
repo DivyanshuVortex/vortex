@@ -48,15 +48,18 @@ export class CrossEncoderReranker {
 
     const model = await this.modelPromise;
 
-    const pairs = chunks.map((chunk) => ({
-      text: query,
-      text_pair: this.truncateForModel(chunk.content),
-    }));
+    const pairs = chunks.map((chunk) => {
+      const header = [chunk.file, chunk.symbolPath].filter(Boolean).join(" :: ");
+      const contextContent = header ? `${header}\n${chunk.content}` : chunk.content;
+      return {
+        text: query,
+        text_pair: this.truncateForModel(contextContent),
+      };
+    });
 
     const scored: ScoredChunk[] = [];
 
-    // Process in true batches using Promise.all for concurrent inference
-    const BATCH_SIZE = 16;
+    const BATCH_SIZE = 8;
     for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
       const batch = pairs.slice(i, i + BATCH_SIZE);
       const batchChunks = chunks.slice(i, i + BATCH_SIZE);

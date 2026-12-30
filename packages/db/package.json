@@ -4,10 +4,11 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --dts",
+    "build": "prisma generate && tsup src/index.ts --format cjs,esm --dts",
     "dev": "tsup src/index.ts --format cjs,esm --watch",
     "lint": "eslint .",
-    "check-types": "tsc --noEmit"
+    "check-types": "tsc --noEmit",
+    "test": "tsx --test src/*.test.ts"
   },
   "dependencies": {
     "@prisma/client": "^5.14.0"
@@ -17,6 +18,7 @@
     "@vortex/typescript-config": "workspace:*",
     "prisma": "^5.14.0",
     "tsup": "^8.0.2",
-    "typescript": "5.9.2"
+    "typescript": "5.9.2",
+    "tsx": "^4.21.0"
   }
 }

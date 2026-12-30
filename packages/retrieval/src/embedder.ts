@@ -108,12 +108,18 @@ export class LocalEmbedder {
   public async embedChunks(chunks: Chunk[]): Promise<number[][]> {
     if (chunks.length === 0) return [];
 
-    const formattedTexts = await Promise.all(chunks.map(c => this.formatChunk(c)));
+    const EMBED_BATCH_SIZE = 32;
     const extractor = await this.extractorPromise;
+    const results: number[][] = [];
 
-    const output = await extractor(formattedTexts, { pooling: 'mean', normalize: true });
+    for (let i = 0; i < chunks.length; i += EMBED_BATCH_SIZE) {
+      const chunkBatch = chunks.slice(i, i + EMBED_BATCH_SIZE);
+      const formattedTexts = await Promise.all(chunkBatch.map(c => this.formatChunk(c)));
+      const output = await extractor(formattedTexts, { pooling: 'mean', normalize: true });
+      results.push(...(output.tolist() as number[][]));
+    }
 
-    return output.tolist() as number[][];
+    return results;
   }
 
   /**

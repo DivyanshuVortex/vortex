@@ -35,7 +35,7 @@ export async function* scanFiles(rootDir: string): AsyncGenerator<ScannedFile> {
       if (entry.isDirectory()) {
         yield* walk(fullPath);
       } else if (entry.isFile()) {
-        const classification = classifyFile(fullPath);
+        const classification = classifyFile(fullPath, rootDir);
         if (classification.shouldIndex) {
           yield { path: fullPath, classification };
         }

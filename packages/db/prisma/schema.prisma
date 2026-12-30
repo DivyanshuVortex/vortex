@@ -14,6 +14,10 @@ model Chunk {
   name         String
   symbolPath   String
   kind         String
+  parentId     String?
+  fileCategory String?
+  outgoingDependencies ChunkDependency[] @relation("ChunkSource")
+  incomingDependencies ChunkDependency[] @relation("ChunkTarget")
   parent       String?
   isExported   Boolean
   isAsync      Boolean
@@ -32,6 +36,8 @@ model ChunkDependency {
   sourceChunkId  String
   targetChunkId  String
   dependencyName String
+  source Chunk @relation("ChunkSource", fields: [sourceChunkId], references: [id], onDelete: Cascade)
+  target Chunk @relation("ChunkTarget", fields: [targetChunkId], references: [id], onDelete: Cascade)
 
   @@id([sourceChunkId, targetChunkId])
   @@index([targetChunkId])
@@ -77,4 +83,10 @@ model LLMCache {
   createdAt      DateTime @default(now())
   lastAccessedAt DateTime @default(now())
   hitCount       Int      @default(0)
+}
+
+model IndexMetadata {
+  key String @id
+  value String
+  updatedAt DateTime @updatedAt
 }

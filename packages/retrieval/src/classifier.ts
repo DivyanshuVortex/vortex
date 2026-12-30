@@ -107,10 +107,11 @@ const TEST_DIRS = new Set([
  * Classifies a file based on its path, name, and extension
  * to determine how it should be indexed.
  */
-export function classifyFile(filePath: string): FileClassification {
+export function classifyFile(filePath: string, rootDir?: string): FileClassification {
   const ext = path.extname(filePath).toLowerCase();
   const basename = path.basename(filePath);
-  const segments = filePath.split(path.sep);
+  const relativePath = rootDir ? path.relative(rootDir, filePath) : filePath;
+  const segments = relativePath.split(path.sep).filter(Boolean);
 
   // Check if file is in a generated directory
   if (segments.some(s => GENERATED_DIRS.has(s))) {
@@ -201,7 +202,7 @@ export function loadIgnoreRules(rootDir: string): Ignore {
   // Always ignore these directories
   ign.add([
     "node_modules", ".git", "dist", "build", "out", ".next",
-    "coverage", "logs", "*.log", ".*",
+    "coverage", "logs", "*.log", ".env", ".env.*", "!.env.example", ".vortex*",
   ]);
 
   return ign;

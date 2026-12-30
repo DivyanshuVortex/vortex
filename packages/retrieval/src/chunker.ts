@@ -74,9 +74,38 @@ export function chunkFile(
   filePath: string,
   classification?: FileClassification,
 ): Chunk[] {
-  // If classification says skip, return empty
   if (classification && !classification.shouldIndex) {
     return [];
+  }
+
+  if (classification?.indexStrategy === "metadata-only") {
+    const basename = path.basename(filePath);
+    let sizeBytes = 0;
+    try {
+      sizeBytes = fs.statSync(filePath).size;
+    } catch {
+      return [];
+    }
+
+    const content = `Metadata-only file: ${basename} (${sizeBytes} bytes)`;
+    const hash = computeContentHash(content);
+    return [
+      {
+        id: createChunkId(filePath, basename, hash, 1),
+        file: filePath,
+        language: path.extname(filePath).replace(".", "") || "text",
+        name: basename,
+        symbolPath: basename,
+        kind: "module",
+        isExported: false,
+        isAsync: false,
+        dependencies: [],
+        startLine: 1,
+        endLine: 1,
+        hash,
+        content,
+      },
+    ];
   }
 
   let source: string;

@@ -1,3 +1,4 @@
+import { dbChunkToChunk } from "./chunk-mapper";
 import { Chunk } from "./chunker";
 import { BM25Index } from "./bm25";
 import { createQueryChunk } from "@vortex/shared";
@@ -233,23 +234,7 @@ export class HybridRetriever {
       where: { id: { in: [...ids] } },
     });
 
-    return dbChunks.map((dbChunk: any) => ({
-      id: dbChunk.id,
-      file: dbChunk.file,
-      language: dbChunk.language,
-      name: dbChunk.name,
-      symbolPath: dbChunk.symbolPath,
-      kind: dbChunk.kind as Chunk["kind"],
-      parent: dbChunk.parent || undefined,
-      isExported: dbChunk.isExported,
-      isAsync: dbChunk.isAsync,
-      signature: dbChunk.signature || undefined,
-      dependencies: JSON.parse(dbChunk.dependencies) as string[],
-      startLine: dbChunk.startLine,
-      endLine: dbChunk.endLine,
-      hash: dbChunk.hash,
-      content: dbChunk.content,
-    }));
+    return dbChunks.map(dbChunkToChunk);
   }
 
   private applyFinalSelection(
