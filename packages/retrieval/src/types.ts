@@ -1,4 +1,5 @@
 import { Chunk, ChunkKind } from "./chunker";
+import type { RankingOptions } from "./ranking";
 
 /**
  * Result from the retrieval pipeline with provenance and scoring.
@@ -70,7 +71,7 @@ export interface ScoredChunk {
 /**
  * Configuration for the hybrid retrieval pipeline.
  */
-export interface HybridRetrieverConfig {
+export interface HybridRetrieverConfig extends RankingOptions {
   /** Number of candidates to fetch from each retrieval method before merging (default: 20) */
   candidatesPerMethod?: number;
   /** Final number of results after reranking (default: 10) */
