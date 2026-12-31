@@ -1,3 +1,6 @@
+import { formatContextEvidence } from "../context/evidence";
+import { generateStructured } from "../llm/llm-structured";
+import { AgentTool } from "../tools/tool-types";
 import { BaseAgent } from "./base-agent";
 import {
   AgentInput,
@@ -23,36 +26,58 @@ export class SynthesizerAgent extends BaseAgent {
 
   readonly systemPrompt = Prompts.synthesizerSystemPrompt;
 
+  public override registerTools(_tools: AgentTool[]): void {
+    // SynthesizerAgent produces structured JSON synthesis without tool-loop execution.
+  }
+
+  public override async run(
+    input: AgentInput,
+    options?: {
+      deadlineMs?: number;
+    }
+  ): Promise<AgentOutput & SynthesisOutput> {
+    const fullPrompt = `${this.systemPrompt}\n\n${this.buildPrompt(input)}`;
+    const signal = options?.deadlineMs === undefined ? undefined : AbortSignal.timeout(options.deadlineMs);
+    const data = await generateStructured<SynthesisOutput>(
+      this.client,
+      fullPrompt,
+      SynthesisOutputSchema,
+      {
+        label: this.name,
+        maxValidationRetries: 3,
+        rootDir: this.agentRootDir,
+        signal,
+      }
+    );
+
+    return {
+      agentName: this.name,
+      findings: [
+        ...data.criticalIssues.map((issue) => ({
+          type: "critical",
+          description: issue,
+        })),
+        ...data.suggestions.map((suggestion) => ({
+          type: "suggestion",
+          description: suggestion,
+        })),
+      ],
+      summary: data.summary,
+      verdict: data.verdict,
+      criticalIssues: data.criticalIssues,
+      suggestions: data.suggestions,
+      markdownReport: data.markdownReport,
+    };
+  }
+
   protected buildPrompt(input: AgentInput): string {
     const securityOutput = input.previousOutputs?.security as SecurityOutput | undefined;
     const architectureOutput = input.previousOutputs?.architecture as ArchitectureOutput | undefined;
 
-    let prompt = `## PR Diff\n\`\`\`diff\n${input.diff}\n\`\`\`\n`;
-
-    prompt += `\n## SecurityAgent Report\n`;
-    if (securityOutput) {
-      prompt += `Risk Level: ${securityOutput.riskLevel}\n`;
-      prompt += `Summary: ${securityOutput.summary}\n`;
-      prompt += `Findings:\n\`\`\`json\n${JSON.stringify(securityOutput.findings, null, 2)}\n\`\`\`\n`;
-    } else {
-      prompt += `No security analysis available.\n`;
-    }
-
-    prompt += `\n## ArchitectureAgent Report\n`;
-    if (architectureOutput) {
-      prompt += `Consistency Score: ${architectureOutput.consistencyScore}\n`;
-      prompt += `Summary: ${architectureOutput.summary}\n`;
-      prompt += `Findings:\n\`\`\`json\n${JSON.stringify(architectureOutput.findings, null, 2)}\n\`\`\`\n`;
-    } else {
-      prompt += `No architecture analysis available.\n`;
-    }
-
-    if (input.memories && input.memories.length > 0) {
-      prompt += `\n## Historical Context (Past Reviews)\n`;
-      input.memories.forEach((mem, i) => {
-        prompt += `- ${mem}\n`;
-      });
-    }
+    let prompt = `Reviewed diff (JSON):\n${JSON.stringify(input.diff)}\n\n`;
+    prompt += `SecurityAgent report (JSON):\n${JSON.stringify(securityOutput ?? null, null, 2)}\n\n`;
+    prompt += `ArchitectureAgent report (JSON):\n${JSON.stringify(architectureOutput ?? null, null, 2)}\n\n`;
+    prompt += formatContextEvidence(input.contextChunks, input.memories);
 
     prompt += `\nSynthesize all the above into a final review. Return the JSON object as specified.`;
 

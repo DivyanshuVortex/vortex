@@ -1,6 +1,23 @@
+import { formatContextEvidence } from "../context/evidence";
 import { BaseAgent } from "./base-agent";
-import { AgentInput, AgentOutput } from "./types";
+import { AgentInput, AgentOutput, AgentState } from "./types";
 import { Prompts } from "@vortex/shared";
+
+function createDefaultAgentState(verdict: AgentState["verdict"]): AgentState {
+  return {
+    evidence: {
+      filesRead: [],
+      symbolsObserved: [],
+      dependenciesObserved: [],
+      externalSchemasFound: {},
+      confidence: "LOW",
+    },
+    plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+    execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+    verification: { contractItems: [], passed: [], failed: [] },
+    verdict,
+  };
+}
 
 /**
  * AutonomousAgent — An agent capable of planning and executing tasks autonomously.
@@ -17,18 +34,12 @@ export class AutonomousAgent extends BaseAgent {
   readonly systemPrompt = Prompts.autonomousSystemPrompt;
 
   protected buildPrompt(input: AgentInput): string {
-    const { diff, contextChunks } = input;
-    
-    let prompt = `USER TASK:\n${diff}\n`;
-
-    if (contextChunks && contextChunks.length > 0) {
-      prompt += `\nPROVIDED CONTEXT:\n`;
-      contextChunks.forEach((chunk, i) => {
-        prompt += `--- Context Chunk ${i + 1} (${chunk.file}) ---\n${chunk.content}\n\n`;
-      });
+    const { diff, contextChunks, memories } = input;
+    const parts = [`USER TASK:\n${diff}`];
+    if ((contextChunks && contextChunks.length > 0) || (memories && memories.length > 0)) {
+      parts.push(formatContextEvidence(contextChunks ?? [], memories ?? []));
     }
-
-    return prompt;
+    return parts.join("\n\n");
   }
 
   protected parseOutput(rawResponse: string): AgentOutput {
@@ -36,6 +47,12 @@ export class AutonomousAgent extends BaseAgent {
       agentName: this.name,
       summary: rawResponse,
       findings: [],
+      runOutcome: {
+        status: "COMPLETE",
+        reason: "Single-turn completion.",
+        iterations: 1,
+        state: createDefaultAgentState("COMPLETE"),
+      },
     };
   }
 }

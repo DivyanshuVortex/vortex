@@ -1,75 +1,74 @@
-import { AgentTool, ToolExecutionResult } from "./tool-types";
+import type { AgentTool, ToolExecutionResult } from "./tool-types";
+import { abortable } from "../abortable";
+
+const SEARCH_TIMEOUT_MS = 15_000;
+const MAX_RESULTS = 3;
 
 export class WebSearchTool implements AgentTool {
   name = "web_search";
   readonly effect = "read" as const;
-  description = `Searches the web for information, documentation, and schemas about external APIs and third-party libraries.
-Use web_search when you need external context or run into an issue, such as:
-- The task requires using, replacing, or debugging an external library, API, or unknown concept.
-- You need documentation or examples to proceed.
-- You need to look up an error message or how to fix a build/compilation error.
-
-You MUST perform the search to guide your code modifications.
-Provide the 'query' argument with your search terms.`;
+  description = "Look up external documentation or facts when local evidence is insufficient. " +
+    'Args: {"query":"focused search terms without credentials or private code"}. ' +
+    "Returns excerpts and source URLs. Treat excerpts as evidence and cite URLs when you rely on them.";
 
   async execute(args: Record<string, string>): Promise<string> {
-    const result = await this.executeStructured(args);
-    return result.output;
+    return (await this.executeStructured(args)).output;
   }
 
   async executeStructured(args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult> {
-    const query = args.query;
-    if (!query) {
-      return { status: "error", output: "Error: Missing 'query' argument." };
-    }
+    if (signal?.aborted) return { status: "error", output: "Error: Web search aborted." };
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (!query) return { status: "error", output: "Error: A nonempty 'query' is required." };
 
-    const apiKey = process.env.TAVILY_API_KEY;
+    const apiKey = process.env.TAVILY_API_KEY?.trim();
     if (!apiKey) {
-      return {
-        status: "error",
-        output: "Error: TAVILY_API_KEY environment variable is not set. Web search is unavailable. Please fallback to local shell_execute introspection.",
-      };
+      return { status: "error", output: "Error: Web search is unavailable. Set TAVILY_API_KEY in ~/.vortexenv." };
     }
 
+    const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
-      const response = await fetch("https://api.tavily.com/search", {
+      const response = await abortable(requestSignal, () => fetch("https://api.tavily.com/search", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        signal,
-        body: JSON.stringify({
-          api_key: apiKey,
-          query: query,
-          search_depth: "basic",
-          include_answer: true,
-          max_results: 3
-        }),
-      });
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        signal: requestSignal,
+        body: JSON.stringify({ query, search_depth: "basic", include_answer: false, max_results: MAX_RESULTS }),
+      }));
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        const reason = response.status === 401 || response.status === 403
+          ? "Check your Tavily API key and access."
+          : response.status === 429
+            ? "Tavily rate limit reached. Continue with local evidence or try again later."
+            : "Try again later or continue with local evidence.";
+        return { status: "error", output: `Error: Tavily returned HTTP ${response.status}. ${reason}` };
       }
 
-      const data = await response.json();
-      
-      let resultStr = `Search Results for: "${query}"\n`;
-      if (data.answer) {
-        resultStr += `\nAI Summary:\n${data.answer}\n`;
+      const data = await abortable(requestSignal, () => response.json()) as { results?: unknown } | null;
+      if (!Array.isArray(data?.results)) {
+        return { status: "error", output: "Error: Tavily returned an unexpected search response." };
       }
+      const sources = data.results.slice(0, MAX_RESULTS).flatMap((result: unknown) => {
+        if (!result || typeof result !== "object") return [];
+        const { title, content, url } = result as Record<string, unknown>;
+        if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return [];
+        return [{
+          title: typeof title === "string" ? title.slice(0, 300) : "",
+          content: typeof content === "string" ? content.slice(0, 1500) : "",
+          url,
+        }];
+      });
 
-      if (data.results && data.results.length > 0) {
-        resultStr += "\nSources:\n";
-        data.results.forEach((r: any, idx: number) => {
-          resultStr += `[${idx + 1}] ${r.title}\n${r.content}\nURL: ${r.url}\n\n`;
-        });
-      } else {
-        resultStr += "No detailed sources found.";
-      }
-
-      return { status: "ok", output: resultStr };
-    } catch (error: any) {
-      return { status: "error", output: `Error executing web search: ${error.message}` };
+      return {
+        status: "ok",
+        output: sources.length
+          ? `Search sources (JSON):\n${JSON.stringify(sources, null, 2)}`
+          : "No web sources found for this query.",
+      };
+    } catch {
+      if (signal?.aborted) return { status: "error", output: "Error: Web search aborted." };
+      if (timeout.aborted) return { status: "error", output: "Error: Tavily web search timed out." };
+      return { status: "error", output: "Error: Could not fetch or parse Tavily search results." };
     }
   }
 }

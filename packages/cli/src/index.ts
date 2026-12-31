@@ -36,11 +36,12 @@ program.hook("preAction", async (thisCommand, actionCommand) => {
 
     if (process.env.GEMINI_API_KEY || process.env.OPENROUTER_API_KEY || process.env.GROQ_API_KEY) {
       const priorityString = process.env.VORTEX_MODEL_PRIORITY;
-      const { DEFAULT_MODEL_PRIORITY, LLMCacheManager } = await import("@vortex/engine");
+      const { DEFAULT_MODEL_PRIORITY, Indexer, LLMCacheManager } = await import("@vortex/engine");
       let models = priorityString
         ? priorityString.split(",").map((s) => s.trim()).filter(Boolean)
         : DEFAULT_MODEL_PRIORITY;
-      const workingModel = await LLMCacheManager.getWorkingModel();
+      const newProject = actionCommand.opts().newProject;
+      const workingModel = newProject ? null : await LLMCacheManager.getWorkingModel(new Indexer().workspaceRoot);
       if (workingModel && models.includes(workingModel)) {
         models = [workingModel, ...models.filter((m: string) => m !== workingModel)];
       }

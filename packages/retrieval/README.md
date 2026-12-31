@@ -4,11 +4,11 @@ Hybrid code retrieval and offline evaluation package for Vortex.
 
 ## Source layout
 
-- [Chunking](src/chunking) discovers and parses files into [chunk records](src/types.ts).
-- [Indexing](src/indexing) generates embeddings and maintains the vector and keyword indexes.
-- [Search](src/search) retrieves, expands, and ranks candidates from those indexes.
+- [Chunking](src/chunking) discovers, classifies, and parses files into [chunk records](src/types.ts). Both Git-tracked and directory scans apply `.gitignore`, `.vortexignore`, and built-in exclusions, and `classifyFile` marks lockfiles as metadata-only (`shouldEmbed: false`) so they remain keyword-searchable without generating embeddings.
+- [Indexing](src/indexing) generates embeddings and maintains the SQLite, BM25, and optional HNSW indexes. Cross-batch `ChunkDependency` edges are refreshed after all chunk writes and stale-file cleanups finish.
+- [Search](src/search) retrieves, expands, fuses, and reranks candidates from those indexes. `CrossEncoderReranker` tokenizes query and chunk as a pair and falls back to fused ranking if unavailable.
 
-The engine's [Indexer](../engine/src/indexer.ts) coordinates repository indexing and search. The engine keeps [context assembly](../engine/src/context), [model calls](../engine/src/llm), [tools](../engine/src/tools), and the [agent loop](../engine/src/agents) in separate folders.
+The engine's [Indexer](../engine/src/indexer.ts) coordinates repository indexing, incremental file sync, and search. The engine keeps [context assembly](../engine/src/context), [model calls](../engine/src/llm), [tools](../engine/src/tools), and the [agent loop](../engine/src/agents) in separate folders.
 
 ## Evaluation Harness Overview
 

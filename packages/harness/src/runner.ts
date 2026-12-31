@@ -22,6 +22,7 @@ export interface TaskRunnerResult {
   tokensUsed?: number | null;
   llmCalls?: number;
   cacheHits?: number;
+  unobservedEditAttempts?: number;
   timedOut?: boolean;
   error?: string;
 }
@@ -134,7 +135,7 @@ function runVerificationCommand(
 
 async function runDefaultAgent(cwd: string, task: EvalTask): Promise<TaskRunnerResult> {
   resetLLMUsage();
-  const agent = new AutonomousAgent();
+  const agent = new AutonomousAgent(undefined, cwd);
 
   agent.registerTools([
     new FileWriteTool(cwd),
@@ -146,7 +147,7 @@ async function runDefaultAgent(cwd: string, task: EvalTask): Promise<TaskRunnerR
   let steps = 0;
 
   try {
-    await agent.run(
+    const result = await agent.run(
       {
         diff: task.description,
         contextChunks: [],
@@ -161,10 +162,11 @@ async function runDefaultAgent(cwd: string, task: EvalTask): Promise<TaskRunnerR
 
     const usage = getLLMUsage();
     return {
-      steps,
+      steps: result.runOutcome?.iterations ?? steps,
       tokensUsed: usage.totalTokens,
       llmCalls: usage.calls,
       cacheHits: usage.cacheHits,
+      unobservedEditAttempts: agent.unobservedEditAttempts,
     };
   } catch (err: any) {
     const usage = getLLMUsage();
@@ -173,6 +175,7 @@ async function runDefaultAgent(cwd: string, task: EvalTask): Promise<TaskRunnerR
       tokensUsed: usage.calls > 0 ? usage.totalTokens : null,
       llmCalls: usage.calls,
       cacheHits: usage.cacheHits,
+      unobservedEditAttempts: agent.unobservedEditAttempts,
       error: redactSecrets(err?.message ?? String(err)),
     };
   }
@@ -207,6 +210,7 @@ export async function evaluateDataset(
       let tokensUsed: number | null = null;
       let llmCalls: number | undefined;
       let cacheHits: number | undefined;
+      let unobservedEditAttempts: number | undefined;
       let timedOut = false;
       let errorMsg: string | undefined;
 
@@ -225,6 +229,7 @@ export async function evaluateDataset(
           tokensUsed = agentResult.tokensUsed ?? null;
           llmCalls = agentResult.llmCalls;
           cacheHits = agentResult.cacheHits;
+          unobservedEditAttempts = agentResult.unobservedEditAttempts;
           timedOut = Boolean(agentResult.timedOut);
           if (agentResult.error) {
             errorMsg = redactSecrets(agentResult.error);
@@ -255,6 +260,7 @@ export async function evaluateDataset(
         tokensUsed,
         ...(llmCalls !== undefined ? { llmCalls } : {}),
         ...(cacheHits !== undefined ? { cacheHits } : {}),
+        ...(unobservedEditAttempts !== undefined ? { unobservedEditAttempts } : {}),
         ...(timedOut ? { timedOut } : {}),
         durationMs,
         ...(errorMsg ? { error: errorMsg } : {}),

@@ -1,214 +1,179 @@
-# Vortex - Developer Intelligence & PR Review Engine
+# Vortex
 
-![npm version](https://img.shields.io/npm/v/vortex-cli)
-![Node.js Version](https://img.shields.io/node/v/vortex-cli)
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
+Vortex is a local-first CLI and code intelligence engine that indexes a repository, answers codebase questions, reviews pull requests and local diffs, analyzes GitHub issues, and runs an autonomous coding agent in your terminal.
 
-**Vortex** is an autonomous, AI-powered developer assistant and CLI tool that combines semantic code search, Git integration, and LLM-based intelligence. It provides contextual code reviews, deeply technical issue analysis, interactive semantic search, and an autonomous coding agent to help you solve tasks right in your terminal.
-
----
-
-## Quick Start
+## Quick start
 
 ### Installation
 
-Install Vortex globally via npm:
+Install the CLI globally:
+
 ```bash
 npm install -g @vortex-ai/cli
 ```
 
 ### Configuration
 
-Vortex requires an API key for its LLM engine (e.g., Google Gemini or Groq). You can easily configure your keys globally using the `config` command:
+Vortex needs at least one LLM provider key (`GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`). You can also store a Tavily key for `web_search` and a GitHub token for private repositories or higher API rate limits.
 
 ```bash
-# Add your Gemini API key
 vortex config set gemini "your_gemini_key_here"
-
-# Add your Groq API key
 vortex config set groq "your_groq_key_here"
-
-# Add your OpenRouter API key (fallback provider)
 vortex config set openrouter "your_openrouter_key_here"
-
-# View your active configuration
+vortex config set tavily "your_tavily_key_here"
 vortex config list
 ```
 
-You can also pass inline environment variables or an explicit `--env-file <path>` (configuration precedence: `process.env` > `~/.vortexenv` > `--env-file`; arbitrary `cwd/.env` files are not auto-loaded). Any single configured provider (`GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`) is sufficient.
+Configuration values load in this order:
 
-### Your First Commands
+1. `process.env`
+2. `~/.vortexenv` (created with mode `0600` by `vortex config set`)
+3. `--env-file <path>` passed on the command line
 
-`vortex init` needs Node.js and write access to the project directory. It uses Git to list tracked files when available and can scan a directory directly. Embeddings run locally and need internet access on the first run unless the MiniLM model is already cached. No LLM API key is needed for indexing.
+Vortex does not auto-load arbitrary `.env` files from the current working directory.
 
-Tree-sitter parsers and HNSW vector search are optional native add-ons. Installing them from source can require Python and a C++ build toolchain. Without them, Vortex still uses the TypeScript parser for JS and TS, a fallback parser for other supported languages, and exact vector search over embeddings stored in SQLite.
+Optional environment variables:
+
+- `VORTEX_MODEL_PRIORITY`: Comma-separated model list overriding the default Gemini, Groq, and OpenRouter fallback order.
+- `VORTEX_DISABLE_CACHE=true`: Disables the project LLM response cache.
+- `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`: Credentials and repository overrides for `review`, `issue`, and `solve-issue`.
+
+### First commands
+
+`vortex init` requires Node.js and write access to the repository. It uses Git to list tracked files when inside a repository and walks the directory directly otherwise. Embeddings run locally with `Xenova/all-MiniLM-L6-v2` (accelerated via `onnxruntime-node`), which downloads and caches the model on first run if it is not already cached. Indexing requires no LLM API key.
+
+Tree-sitter parsers and HNSW vector indexing are optional native add-ons whose source builds can require Python and a C++ toolchain. When those add-ons are absent, Vortex parses JavaScript and TypeScript with the TypeScript compiler API, parses other languages with the sliding-window fallback parser, and runs exact cosine similarity search over embeddings stored in SQLite.
 
 ```bash
-# 1. Initialize the local vector and BM25 indexes for your repository
+# 1. Build local chunks, embeddings, BM25, and dependency edges
 vortex init
 
-# 2. Ask the autonomous agent to solve a task
-vortex solve "Refactor the authentication middleware to use JWT"
-
-# 3. Perform a multi-agent review on a pull request
-vortex review --pr 42
-```
-
-After a query completes Vortex prints the number of LLM calls and the input and output token totals. Cached responses are shown as cache hits and do not count as new provider calls.
-
----
-
-## Core Features
-
-- **`vortex solve <prompt>`**: Autonomous AI agent that explores your codebase, writes code, and executes terminal commands to solve your task.
-  - `--auto-approve`: Skip interactive prompts for file writes and shell commands.
-  - `--max-steps <number>`: Maximum number of agent loop iterations (default: 30).
-  - `--new-project <folder>`: Create a new project folder and initialize git before solving.
-  - `--verify [command]`: Run a verification command (or auto-discovered repo test/typecheck scripts when `--verify` is passed without a command) before completing. Omitting `--verify` skips automatic builds.
-  - `--env-file <path>`: Load additional environment variables from a specific `.env` file without overriding existing shell variables.
-- **`vortex solve-issue --id <id>`**: Seamlessly connects GitHub issues with the Autonomous Agent. Fetches the issue, runs RAG to find relevant local code, and automatically writes the fix.
-  - Accepts `--auto-approve`, `--max-steps`, and `--verify` flags just like the solve command.
-- **`vortex review --pr <id>`**: Multi-agent PR review analyzing security, architecture, and logic.
-- **`vortex search -q <query>`**: Semantic, natural language code search backed by AI explanations.
-- **`vortex issue --id <id>`**: Analyzes GitHub issues and proposes step-by-step local code fixes.
-- **`vortex graph`**: Automatically generates Mermaid dependency graphs of your files or entire project.
-
-### Search options
-
-```bash
-# Search with the default result limit
-vortex search -q "How does authorization work?"
-
-# Expand a broad query into focused subqueries
+# 2. Search the repository and get a grounded explanation
 vortex search -q "How does authorization work?" --expand-query
 
-# Control the number of final chunks returned
-vortex search -q "Where are tokens validated?" --limit 10
+# 3. Review local uncommitted changes or a GitHub pull request
+vortex review
+vortex review --pr 42
+
+# 4. Run the autonomous coding agent with verification
+vortex solve "Refactor the auth middleware to validate JWTs" --verify
 ```
 
-Search uses the original query and can add focused subqueries. Results are merged by stable chunk ID. The retrieval pipeline combines vector search BM25 graph expansion and cross-encoder reranking.
+At the end of `search`, `review`, `solve`, and `solve-issue`, Vortex prints LLM call counts, cache hits, and input and output token totals.
 
-For example a broad query such as `How does authorization work?` can be expanded into focused searches such as:
+## Commands
 
-```text
-How does authorization work?
-Where are access tokens validated?
-Which middleware checks user permissions?
-How are unauthorized requests handled?
-```
+Global option:
 
-Vortex searches each query then keeps the highest scoring result for each chunk. Long code chunks are also sampled from the beginning the middle and the end before reranking. This keeps declarations and closing logic visible to the cross-encoder.
+- `--env-file <path>`: Load environment variables from a specific file without overriding `process.env` or `~/.vortexenv`.
 
-*Note: The CLI is deeply optimized for performance. We recently pruned obsolete commands to focus purely on autonomous intelligence.*
+Command reference:
 
+- `vortex init [--reindex]`: Indexes tracked or scanned files into SQLite, BM25, and optional HNSW, then adds Vortex index paths to `.gitignore`.
+- `vortex search -q <text> [-l <number>] [--expand-query] [--no-cache]`: Runs hybrid retrieval and answers using retrieved code chunks and recalled project memory. Default limit is `20`.
+- `vortex review [--pr <number>] [--no-cache]`: Reviews a pull request when `--pr` is set, or `git diff HEAD` otherwise. Recalls project memory, runs security and architecture analysis, grounds file citations, and synthesizes a final report.
+- `vortex issue --id <number> [--no-cache]`: Fetches a GitHub issue and its comments, retrieves relevant code with hybrid search, and prints an implementation analysis.
+- `vortex graph [--file <path>] [--detailed]`: Outputs a Mermaid dependency graph for the repository or a single file.
+- `vortex solve <prompt> [--auto-approve] [--max-steps <number>] [--new-project <folder>] [--verify [command]]`: Plans and executes code edits with workspace tools. Default `--max-steps` is `30`. Passing `--verify` without a command auto-discovers build, type-check, lint, and test scripts from `package.json`.
+- `vortex solve-issue --id <number> [--auto-approve] [--max-steps <number>] [--verify [command]]`: Fetches a GitHub issue, gathers hybrid context, and delegates the fix to `solve`.
+- `vortex config set <provider> <value>` and `vortex config list`: Manages keys in `~/.vortexenv` for `gemini`, `groq`, `openrouter`, and `tavily`.
+- `vortex cache stats` and `vortex cache clear`: Inspects or clears the project-scoped LLM response cache.
 
-*Note: Most read-only analysis commands automatically cache LLM requests to speed up subsequent runs and save API costs.*
+### Search and query expansion
 
----
+`vortex search` passes the original query (plus up to 4 LLM-generated variants when `--expand-query` is set) through `Indexer.plannedHybridSearch`. Candidate sets are merged by stable chunk ID keeping each chunk's highest score, reranked once against the original query with `Xenova/ms-marco-MiniLM-L-6-v2`, and filtered to at most `3` chunks per file within a `12,000`-token budget. Long chunks are sampled from the start, middle, and end before cross-encoder scoring so declarations and closing logic remain visible.
 
-## Real-world Examples
+## Architecture
 
-**Scenario 1: Refactoring Code Autonomously**
-```bash
-vortex solve "Refactor the authentication middleware to use JWT instead of sessions, making sure it aligns with the existing User model"
-```
-
-**Scenario 2: Pre-Merge Security & Architecture Review**
-```bash
-vortex review --pr 104
-# Output: ReviewOrchestrator analyzes security and architecture patterns, and the Synthesizer produces a unified verdict and diff recommendations.
-```
-
-**Scenario 3: Fully Autonomously Solving a GitHub Issue**
-```bash
-vortex solve-issue --id 45
-# Output: Fetches Issue #45, grabs local RAG context, and hands it directly to the ReAct agent which actively writes the code to fix the bug.
-```
-
----
-
-## Architecture Overview
-
-Vortex runs on a sophisticated **Multi-Agent Cognitive Architecture** backed by **Hybrid RAG** (Retrieval-Augmented Generation).
-
-### Multi-Agent System
-Instead of passing code blindly to an LLM, Vortex structures analysis around specialized stages:
-- **Review Orchestrator (`ReviewOrchestrator`)**: Runs batched security vulnerability and architectural consistency analysis against your repo's existing patterns.
-- **Synthesizer Agent (`SynthesizerAgent`)**: Combines findings into an actionable, unified review report and merge verdict.
-- **Autonomous Agent (`AutonomousAgent` / `BaseAgent`)**: An iterative state-machine loop that can execute file system tools, read code, search the web for missing library schemas, and run terminal commands to solve tasks.
-
-### Memory & Retrieval
-Vortex utilizes a multi-layered memory architecture to maintain context without exceeding token limits or sacrificing privacy.
-
-1. **Persistent Agentic Memory (`MemoryService`)**: Acts as episodic memory. Stores review history, architectural decisions, and known bugs in a local SQLite database for cross-PR consistency.
-2. **Hybrid RAG Indexing (`HybridRetriever`)**: Uses AST-aware chunking powered by `tree-sitter` for TS, Python, Go, Rust, Java, C, and C++. It combines on-device Xenova Transformer embeddings with sparse BM25 search, HNSW vector search, weighted Reciprocal Rank Fusion (RRF), and exact-symbol definition boosting. Graph expansion uses normalized chunk dependency IDs, and cross-encoder reranking selects diverse context within a 12,000-token budget. See [packages/retrieval/README.md](packages/retrieval/README.md) for the Recall@K & MRR evaluation harness and offline benchmark metrics.
-
-The default retrieval profile uses 50 vector candidates, 50 BM25 candidates, 25 graph candidates, and a reranking pool of 50 chunks. Final context keeps at most 3 chunks per file.
-
-### Local index files
-
-`vortex init` creates local index data in the project directory:
-
-- `.vortex.db` stores chunks and embeddings
-- `.vortex-bm25.json` stores the BM25 index
-- `.vortex-hnsw.bin` stores the HNSW vector index
-- `.vortex-hnsw.map.json` maps HNSW labels to chunk IDs
-- `.vortex-index-generation.json` records the derived index generation
-
-These paths are added to `.gitignore` by `vortex init`. A generation mismatch triggers a synchronous index rebuild before search results are returned.
+Vortex separates code indexing, retrieval, context assembly, LLM/tool execution, and agent loops across five pipeline stages.
 
 ```mermaid
-graph TD
-    User((User / Developer)) -->|CLI Commands| CLI[Vortex CLI Interface]
-    CLI -->|Task & State Context| Engine[Intelligence Engine Core]
-    
-    subgraph Multi-Agent Cognitive Architecture
-        Engine -->|Delegates to| Orchestrator[ReAct Base Agent / Review Orchestrator]
-        Orchestrator <-->|Zero-Shot Analysis| Sec[Security Vulnerability Agent]
-        Orchestrator <-->|Pattern Recognition| Arch[Architectural Consistency Agent]
-        Orchestrator <-->|Context Aggregation| Synth[Synthesizer / Response Generation Agent]
+flowchart TD
+    CLI[Vortex CLI] --> Indexer[Engine Indexer]
+    CLI --> Context[Context and Memory]
+    CLI --> Review[ReviewOrchestrator]
+    CLI --> Agent["AutonomousAgent and BaseAgent"]
+
+    subgraph Chunking and Indexing
+        Indexer --> Scanner[Scanner and Classifier]
+        Scanner --> Parsers["TS, Tree-sitter, and Fallback Parsers"]
+        Parsers --> Embedder[Local MiniLM Embedder]
+        Embedder --> Store[SQLite and Optional HNSW]
+        Parsers --> BM25[BM25 Index]
     end
-    
-    subgraph Hybrid RAG Pipeline
-        Engine -->|Semantic Queries| Retriever[Hybrid Semantic Retriever]
-        Retriever -->|Dense Embeddings| VectorStore[(Prisma SQLite Vector DB)]
-        Retriever -->|Sparse Lexical| BM25[(BM25 Keyword Index)]
-        Retriever -->|Structural Parse| Chunking[AST-Aware Semantic Chunker]
-        Retriever -->|On-Device Inference| Embedder[Local Xenova Transformers]
+
+    subgraph Retrieval
+        Retriever[HybridRetriever] --> Store
+        Retriever --> BM25
+        Retriever --> Graph[GraphRetriever]
+        Retriever --> Reranker[Cross-Encoder Reranker]
     end
-    
-    Engine <-->|Few-Shot Prompts / Tool Calling| AI((Google Gemini API / Groq LLMs))
-    Orchestrator -->|Autonomous Execution| FileSystem[Local File System & Git Operations]
+
+    subgraph Engine and Tools
+        Agent --> Tools["File, Grep, Shell, RAG, Web, and Undo Tools"]
+        Tools --> Indexer
+        Agent --> LLM[Model Router and Project Cache]
+        Review --> LLM
+    end
+
+    Review --> Grounding[Citation Grounding]
+    Grounding --> Synth[SynthesizerAgent]
 ```
 
----
+### 1. Chunking pipeline (`packages/retrieval/src/chunking`, `packages/engine/src/indexer.ts`)
 
-## Security & Safety Boundaries
+`Indexer.indexRepository` discovers files via Git tracked listings or `scanFiles`, applying `.gitignore`, `.vortexignore`, and built-in exclusions consistently on both paths. `classifyFile` assigns a category and `shouldEmbed` policy: source, test, config, and documentation chunks are embedded, while lockfiles remain `metadata-only` and stay keyword-searchable with `embedding: null`. AST parsers cover TypeScript and JavaScript via the TypeScript compiler API and Python, Go, Rust, Java, C, and C++ via `tree-sitter`, with a sliding-window fallback parser for other files. Dependency edges in `ChunkDependency` are resolved in bounded batches after all chunks and stale-file deletions are committed.
 
-Running autonomous agents on your local machine requires strict safety rails. Vortex includes:
-- **Workspace Containment (`WorkspaceAccess`)**: File read, write, and edit tools enforce strict repository-root containment and reject symlink escapes.
-- **Bounded Process Execution (`ProcessRunner`)**: Subprocesses run with a 120-second default timeout, a 1 MiB output limit, process-tree cancellation, and stripped provider API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, `TAVILY_API_KEY`) by default.
-- **Interactive Diff Approvals**: `solve` pauses for confirmation before running terminal commands or overwriting files unless `--auto-approve` is passed (non-TTY runs without `--auto-approve` exit instead of hanging).
-- **Read-Before-Edit & Verification Gates**: Existing files must be read in the current run (matching on-disk SHA-1 hash) before editing, and `FINAL_ANSWER` is routed through `--verify` when verification is enabled.
-- **Review Citation Grounding**: `ReviewOrchestrator` flags findings whose cited files do not exist in the workspace (`[UNVERIFIED FILE]`) and fails explicitly if a review stage errors.
-- **In-memory undo**: During a `vortex solve` run, `undo_last_edit` reverses the last file tool change and `rollback_edits` reverses all recorded changes. Rollback stops at a file changed outside the journal. History is discarded when the run ends, and shell changes are outside the journal.
+### 2. Retrieval pipeline (`packages/retrieval/src/indexing`, `packages/retrieval/src/search`)
 
----
+`HybridRetriever` combines vector similarity (HNSW or exact SQLite scan) and `BM25Index` keyword search, fuses them with weighted Reciprocal Rank Fusion and exact-symbol definition boosting (`fuseRankedResults`), expands dependency neighbors with `GraphRetriever`, and reranks candidates with `CrossEncoderReranker` (tokenizing query and chunk as a pair, falling back to fused ranking if unavailable). All CLI entry points (`search`, `issue`, `review`, `solve`, `solve-issue`, and `rag_search`) query the same project-scoped `Indexer` and automatically recover missing derived index files when needed.
 
-## Performance & Privacy
+### 3. Context augmentation (`packages/engine/src/context`)
 
-Vortex is engineered for speed and cost-efficiency, keeping the heavy lifting local to your machine:
-- **Zero-Cost Indexing**: Generating embeddings for your repository runs entirely on-device via Xenova Transformers (accelerated 3x-5x via native `onnxruntime-node`), meaning **no API costs** and **complete privacy**.
-- **Token Efficiency**: By intelligently chunking code (AST-aware using multi-language `tree-sitter`) and only sending the most relevant segments to the LLM via Cross-Encoder Reranking, Vortex uses significantly fewer tokens.
-- **Usage Visibility**: Search, solve, and review commands report LLM call counts and token usage at the end of each run.
+`MemoryService` stores and recalls review summaries, architectural decisions, and known bugs in the project's SQLite database. `formatContextEvidence` serializes repository code, web excerpts, and recalled memory into a uniform structured evidence block shared across `search`, `issue`, planning, `AutonomousAgent`, and `review`. `groundReviewFindings` verifies cited file paths for both security and architecture findings against the repository root before synthesis, marking unresolved paths with `[UNVERIFIED FILE]`.
 
----
+### 4. Engine and tools (`packages/engine/src/llm`, `packages/engine/src/tools`)
 
-## Contributing
+- **Model router and cache**: `generateWithRetry` routes across Gemini, Groq, and OpenRouter with exponential backoff, per-project `LLMCacheManager` entries in `.vortex.db`, and `AbortSignal` cancellation that stops in-flight requests, retry delays, and provider fallbacks. `generateStructured` validates JSON output against Zod schemas with automatic repair retries.
+- **Workspace tools**: `read_file`, `write_file`, `replace_in_file`, `grep_search`, `shell_execute`, `rag_search`, `web_search` (Tavily Search API with Bearer auth and 15-second timeout), `undo_last_edit`, and `rollback_edits`. File writes, edits, and rollbacks sync updated chunks incrementally to SQLite, BM25, and HNSW, with a pending-file recovery marker for interrupted syncs.
 
-Contributions are welcome via pull requests.
+### 5. Agent loop (`packages/engine/src/agents`)
 
-### Development Setup
+`BaseAgent` runs a state-machine loop that clones `initialState`, runs consecutive read tools concurrently (up to 4) with mutating tools as sequential barriers, and tracks `AgentRunOutcome` (`status`, `reason`, `iterations`, `state`). Runs terminate cleanly without extra LLM calls on standalone `FINAL_ANSWER` (outside code blocks and tool arguments), explicit `INCOMPLETE`, deadline expiry, 3 consecutive failing tool batches, or turn-budget exhaustion. When `--verify` is enabled, `runProcess` runs the verification command inside the repository root under the run's remaining deadline. XML parsing preserves leading indentation on multiline `target`, `replacement`, and `content` arguments and reports mismatched or unclosed XML tags directly to the agent.
+
+For PR reviews, `ReviewOrchestrator` executes batched security and architecture structured extraction, grounds cited files, and runs `SynthesizerAgent` via `generateStructured` with `SynthesisOutputSchema` (keeping specialist findings visible if synthesis fails).
+
+## Local index files
+
+`vortex init` creates local files in the repository root and adds them to `.gitignore`:
+
+- `.vortex.db`: SQLite database storing code chunks, embeddings, dependency edges, project memory, review history, and the project LLM cache.
+- `.vortex-bm25.json`: Serialized BM25 keyword search index.
+- `.vortex-hnsw.bin`: Optional HNSW approximate nearest-neighbor vector index.
+- `.vortex-hnsw.map.json`: Label-to-chunk-ID mapping for `.vortex-hnsw.bin`.
+- `.vortex-index-generation.json`: Generation counter used to detect stale or interrupted derived indexes.
+
+## Safety boundaries
+
+- **Workspace containment**: `WorkspaceAccess` restricts reads, writes, edits, and grep paths to the resolved repository root and blocks symlink escapes, `.env` files, and `.vortexenv`.
+- **Bounded subprocesses**: `runProcess` enforces a 120-second default timeout, a 1 MiB combined output cap, process-tree termination on timeout or abort, and strips API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, `TAVILY_API_KEY`) unless explicitly allowed.
+- **Interactive approvals**: `solve` and `solve-issue` prompt before overwriting files, undoing edits, or running shell commands unless `--auto-approve` is passed. Non-TTY runs without `--auto-approve` exit with code `1`.
+- **Read-before-edit and verification gates**: Existing files must be read in the current run (verified by on-disk SHA-1 hash) before editing, and completion routes through `--verify` when requested.
+- **In-memory edit journal**: Each `solve` run tracks `write_file` and `replace_in_file` changes in RAM (`EditJournal`). `undo_last_edit` and `rollback_edits` reverse edits in order and stop if a file changed outside the journal. Shell edits are outside the journal, and the journal is discarded when the run exits.
+
+## Monorepo packages
+
+- `packages/cli` (`@vortex-ai/cli`): Command-line entry points and terminal output formatting.
+- `packages/engine` (`@vortex/engine`): Indexer, LLM router, structured output, cache, memory, grounding, tools, and agents.
+- `packages/retrieval` (`@vortex/retrieval`): File discovery, AST/fallback chunkers, embedder, SQLite/HNSW store, BM25, graph retrieval, ranking, reranking, and offline benchmarks. See [packages/retrieval/README.md](packages/retrieval/README.md).
+- `packages/db` (`@vortex/db`): Prisma schema and per-project SQLite database opening and generation tracking.
+- `packages/git` (`@vortex/git`): Offline local Git operations (repo root, tracked files, diffs, remote parsing).
+- `packages/github` (`@vortex/github`): GitHub REST API client for issues, pull requests, diffs, and comments.
+- `packages/shared` (`@vortex/shared`): Shared types, prompt templates, cosine similarity, and URL helpers.
+- `packages/harness` (`@vortex/harness`): Sandboxed evaluation runner and metrics collector (`stepsTaken`, `tokensUsed`, `llmCalls`, `cacheHits`, `unobservedEditAttempts`).
+
+## Development
+
 ```bash
 git clone https://github.com/DivyanshuVortex/vortex.git
 cd vortex
@@ -221,4 +186,4 @@ pnpm test
 
 ## License
 
-This project is licensed under the MIT License.
+MIT

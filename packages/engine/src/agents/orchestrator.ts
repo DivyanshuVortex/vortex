@@ -1,3 +1,4 @@
+import { formatContextEvidence } from "../context/evidence";
 import { groundReviewFindings } from "../context/grounding";
 import { SynthesizerAgent } from "./synthesizer-agent";
 import {
@@ -26,20 +27,21 @@ import { Prompts } from "@vortex/shared";
  */
 export class ReviewOrchestrator {
   private synthesizerAgent: SynthesizerAgent;
+  private apiKey?: string;
+  private tools: AgentTool[] = [];
   private client: GoogleGenAI | null;
 
-  constructor(apiKey?: string) {
+  constructor(apiKey?: string, private readonly rootDir = process.cwd()) {
+    this.apiKey = apiKey;
     this.client = createGeminiClient(apiKey);
-    this.synthesizerAgent = new SynthesizerAgent(apiKey);
+    this.synthesizerAgent = new SynthesizerAgent(apiKey, rootDir);
   }
 
   /**
    * Register tools across all agents that support self-verification.
    */
   public registerTools(tools: AgentTool[]): void {
-    // Currently, ReviewOrchestrator doesn't use tools for the batched call, 
-    // but we can pass them to synthesizer if needed in the future.
-    this.synthesizerAgent.registerTools(tools);
+    this.tools = tools;
   }
 
   /**
@@ -49,29 +51,17 @@ export class ReviewOrchestrator {
     diff: string,
     contextChunks: AgentContextChunk[],
     memories?: string[],
-    rootDir = process.cwd()
+    rootDir = this.rootDir
   ): Promise<OrchestratedReview> {
     const startTime = Date.now();
 
     if (process.env.DEBUG) console.log("\nRunning Batched Security + Architecture Review...");
 
-    let combinedPrompt = `## PR Diff to Review\n\`\`\`diff\n${diff}\n\`\`\`\n`;
-
-    if (contextChunks.length > 0) {
-      combinedPrompt += `\n## Existing Codebase Context\nUse this to understand what patterns the codebase already uses:\n`;
-      contextChunks.forEach((chunk, i) => {
-        combinedPrompt += `\n### Context ${i + 1}: ${chunk.file} → ${chunk.symbolPath}\n\`\`\`${chunk.kind}\n${chunk.content}\n\`\`\`\n`;
-      });
-    }
-
-    if (memories && memories.length > 0) {
-      combinedPrompt += `\n## Historical Context\nThese are relevant findings from past reviews:\n`;
-      memories.forEach((mem, i) => {
-        combinedPrompt += `- Memory ${i + 1}: ${mem}\n`;
-      });
-    }
-
-    combinedPrompt = Prompts.combinedReviewSystemPrompt + "\n\n" + combinedPrompt;
+    const combinedPrompt = [
+      Prompts.combinedReviewSystemPrompt,
+      `Reviewed diff (JSON):\n${JSON.stringify(diff)}`,
+      formatContextEvidence(contextChunks, memories),
+    ].join("\n\n");
 
     let combinedResult: CombinedReviewOutput;
     try {
@@ -79,7 +69,7 @@ export class ReviewOrchestrator {
         this.client,
         combinedPrompt,
         CombinedReviewOutputSchema,
-        { label: "ReviewOrchestrator (Batched)", maxValidationRetries: 3 }
+        { label: "ReviewOrchestrator (Batched)", maxValidationRetries: 3, rootDir }
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -93,7 +83,7 @@ export class ReviewOrchestrator {
     };
 
     const architectureOutput: ArchitectureOutput = {
-      findings: combinedResult.architectureFindings,
+      findings: groundReviewFindings(combinedResult.architectureFindings, rootDir).findings,
       summary: combinedResult.architectureSummary,
       consistencyScore: combinedResult.architectureConsistencyScore,
     };
@@ -114,10 +104,8 @@ export class ReviewOrchestrator {
       },
     };
 
-    const synthesisResult = await this.runAgentSafe(
-      "SynthesizerAgent",
-      () => this.synthesizerAgent.run(synthesisInput)
-    );
+    const synthesizer = rootDir === this.rootDir ? this.synthesizerAgent : new SynthesizerAgent(this.apiKey, rootDir);
+    const synthesisResult = await this.runAgentSafe("SynthesizerAgent", () => synthesizer.run(synthesisInput));
 
     const synthesisOutput: SynthesisOutput = {
       verdict: (synthesisResult as any).verdict ?? "NEEDS_DISCUSSION",

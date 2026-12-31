@@ -24,7 +24,6 @@ import {
 } from "@vortex/engine";
 import { openDatabase } from "@vortex/db";
 import { getGitRoot, isGitRepo } from "@vortex/git";
-import { BM25Index, LocalEmbedder, VectorStore } from "@vortex/retrieval";
 import { ensureVortexGitignore } from "../utils/gitignore";
 
 export async function solveCommand(prompt: string, options: { autoApprove?: boolean; maxSteps?: number; contextChunks?: AgentContextChunk[]; newProject?: string; verify?: string | boolean } = {}) {
@@ -66,17 +65,13 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
 
   console.log(`\n  ${chalk.cyan('◆')} Vortex  ·  solve\n`);
 
-  const db = await openDatabase(rootPath);
+  await openDatabase(rootPath);
 
   const spinner = ora("Reading codebase...").start();
 
   try {
     const indexer = new Indexer(rootPath);
-    const agent = new AutonomousAgent();
-
-    if (options.maxSteps !== undefined) {
-      (agent as any).maxToolIterations = options.maxSteps;
-    }
+    const agent = new AutonomousAgent(undefined, rootPath);
 
     if (!options.contextChunks || options.contextChunks.length === 0) {
       try {
@@ -86,6 +81,8 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
           symbolPath: res.chunk.symbolPath || "anonymous",
           content: res.chunk.content,
           kind: res.chunk.kind || "unknown",
+          startLine: res.chunk.startLine,
+          endLine: res.chunk.endLine,
         }));
       } catch (e) {
         console.warn(chalk.yellow("⚠️ Could not search vector store. Did you run 'vortex init'?"));
@@ -93,24 +90,25 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       }
     }
 
-    const intelligenceAgent = new IntelligenceAgent();
-    const webSearchTool = new WebSearchTool();
-
-    spinner.text = "Gathering external context...";
-    const webQueries = await intelligenceAgent.extractWebSearchQueries(prompt);
-    for (const q of webQueries.slice(0, 2)) {
-      try {
-        const res = await webSearchTool.execute({ query: q });
-        if (!res.includes("Error: TAVILY") && res.trim().length > 0) {
-          options.contextChunks = options.contextChunks || [];
-          options.contextChunks.push({
-            file: "Web Search Result",
-            symbolPath: q,
-            content: res,
-            kind: "web_search"
-          });
+    const intelligenceAgent = new IntelligenceAgent(undefined, rootPath);
+    const webSearchTool = process.env.TAVILY_API_KEY?.trim() ? new WebSearchTool() : undefined;
+    if (webSearchTool) {
+      spinner.text = "Checking whether external documentation is needed...";
+      const webQueries = await intelligenceAgent.extractWebSearchQueries(prompt);
+      for (const query of webQueries) {
+        const result = await webSearchTool.executeStructured({ query });
+        if (result.status === "error") {
+          console.warn(chalk.yellow(result.output));
+          break;
         }
-      } catch (e) {}
+        if (!result.output.startsWith("Search sources")) continue;
+        (options.contextChunks ??= []).push({
+          file: "Web Search Result",
+          symbolPath: query,
+          content: result.output,
+          kind: "web_search",
+        });
+      }
     }
 
     spinner.text = "Planning approach...";
@@ -134,15 +132,14 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       executionPlan = executionPlanStr;
     }
 
-    if (filesToRead.length > 0) {
+    const readTool = new FileReadTool(rootPath);
+    if (Array.isArray(filesToRead)) {
       for (const file of filesToRead) {
-        try {
-          const fullPath = path.resolve(rootPath, file);
-          if (fs.existsSync(fullPath)) {
-            const content = fs.readFileSync(fullPath, "utf-8");
-            options.contextChunks!.push({ file, symbolPath: "file", content, kind: "file" });
-          }
-        } catch { }
+        if (typeof file !== "string") continue;
+        const result = await readTool.executeStructured({ path: file });
+        if (result.status === "ok") {
+          (options.contextChunks ??= []).push({ file, symbolPath: "file", content: result.output, kind: "file" });
+        }
       }
     }
 
@@ -199,24 +196,22 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     };
 
 
-    const writeStore = new VectorStore(undefined, db);
-    const writeEmbedder = new LocalEmbedder();
-    const writeBM25 = new BM25Index();
+    const syncFiles = indexer.syncWorkspaceFiles.bind(indexer);
     const journal = new EditJournal(rootPath);
     agent.registerTools([
-      new FileReadTool(rootPath),
-      new FileWriteTool(rootPath, writeStore, writeEmbedder, writeBM25, approvalCallback, journal),
-      new FileEditTool(rootPath, writeStore, writeEmbedder, writeBM25, approvalCallback, journal),
-      new EditHistoryTool(journal, "undo_last_edit", approvalCallback, writeStore, writeEmbedder, writeBM25),
-      new EditHistoryTool(journal, "rollback_edits", approvalCallback, writeStore, writeEmbedder, writeBM25),
+      readTool,
+      new FileWriteTool(rootPath, undefined, undefined, undefined, approvalCallback, journal, syncFiles),
+      new FileEditTool(rootPath, undefined, undefined, undefined, approvalCallback, journal, syncFiles),
+      new EditHistoryTool(journal, "undo_last_edit", approvalCallback, undefined, undefined, undefined, syncFiles),
+      new EditHistoryTool(journal, "rollback_edits", approvalCallback, undefined, undefined, undefined, syncFiles),
       new ShellExecuteTool(rootPath, approvalCallback),
       new GrepTool(rootPath),
-      new RagSearchTool({ search: (query, config) => indexer.hybridSearch(query, config?.topK) }),
-      new WebSearchTool(),
+      new RagSearchTool({ search: (query, config, signal) => indexer.hybridSearch(query, config?.topK, signal) }),
+      ...(webSearchTool ? [webSearchTool] : []),
     ]);
 
     const initialState = {
-      evidence: { filesRead: filesToRead, symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: 'LOW' as any },
+      evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: 'LOW' as any },
       plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
       execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
       verification: { contractItems: [], passed: [], failed: [] },
@@ -239,6 +234,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       },
       {
         initialState,
+        maxSteps: options.maxSteps,
         verifyCommand: verifyCmd,
         onToolCall: (toolName, args) => {
           if (toolName === "write_file") {
@@ -270,7 +266,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
               if (filePath) {
                 let additions = '0';
                 let deletions = '0';
-                const diffOut = execFileSync("git", ["diff", "--numstat", "--", filePath], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }).trim();
+                const diffOut = execFileSync("git", ["diff", "--numstat", "--", filePath], { cwd: rootPath, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }).trim();
                 
                 if (diffOut) {
                   const diffParts = diffOut.split(/\s+/);
@@ -296,35 +292,37 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       }
     );
 
-    let iterationCount = 1;
-    if (result.summary) {
-       const iterMatch = result.summary.match(/Iter (\d+)/);
-       if (iterMatch && iterMatch[1]) iterationCount = parseInt(iterMatch[1], 10);
-    }
-    
-    let filesChangedCount = 0;
+    const iterationCount = result.runOutcome?.iterations ?? 1;
+    let filesChangedCount = result.runOutcome?.state.execution.filesModified.length ?? 0;
     try {
-      const statOut = execSync(`git diff --shortstat`, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }).trim();
+      const statOut = execSync(`git diff --shortstat`, { cwd: rootPath, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }).trim();
       const filesMatch = statOut.match(/(\d+) file/);
       if (filesMatch && filesMatch[1]) {
-         filesChangedCount = parseInt(filesMatch[1], 10);
+        filesChangedCount = Math.max(filesChangedCount, parseInt(filesMatch[1], 10));
       }
     } catch (e) {}
 
     spinner.stop();
-    const isIncomplete = (result as any).verdict === 'INCOMPLETE' || (result as any).state?.verdict === 'INCOMPLETE';
+    const isIncomplete = result.runOutcome?.status === 'INCOMPLETE';
 
     if (isIncomplete) {
-      console.log(`\n  ${chalk.red('✖')} Task incomplete  ·  stopped or failed`);
+      process.exitCode = 1;
+      const reason = result.runOutcome?.reason || 'stopped or failed';
+      console.log(`\n  ${chalk.red('✖')} Task incomplete  ·  ${reason}  ·  ${iterationCount} iterations`);
     } else {
       console.log(`\n  ────────────────────────────────────────`);
       console.log(`  ${chalk.green('✔')} Task complete  ·  ${filesChangedCount} files modified  ·  ${iterationCount} iterations`);
       console.log(`  ────────────────────────────────────────\n`);
     }
 
+    if (result.summary) {
+      console.log(`  ${result.summary.trim()}\n`);
+    }
+
     console.log(`  ${chalk.gray(formatLLMUsage())}\n`);
 
   } catch (err: any) {
+    process.exitCode = 1;
     spinner.fail("Agent encountered an error");
     console.error(err.message);
   }

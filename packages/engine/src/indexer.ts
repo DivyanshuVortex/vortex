@@ -24,6 +24,9 @@ import * as path from "path";
 import * as fs from "fs";
 import { openDatabase, findProjectRoot, getIndexGeneration, setIndexGeneration, type PrismaClient } from "@vortex/db";
 
+import { applyWorkspaceFile, readIndexMarker, writeIndexMarker } from "./tools/file-index-sync";
+import { WorkspaceAccess } from "./tools/workspace-access";
+
 // ─────────────────────────────────────────────
 // Batching constants
 // ─────────────────────────────────────────────
@@ -43,11 +46,16 @@ export class Indexer {
 
   private root: string;
   private db!: PrismaClient;
+  private workspaceSync?: Promise<string>;
 
   constructor(rootDir = process.cwd()) {
     this.root = this.resolveRoot(rootDir);
     this.store = new VectorStore();
     this.bm25Index = new BM25Index();
+  }
+
+  get workspaceRoot(): string {
+    return this.root;
   }
 
   private getEmbedder(): LocalEmbedder {
@@ -64,6 +72,7 @@ export class Indexer {
     const root = this.resolveRoot(cwd);
     const startTime = Date.now();
     let filesProcessedCount = 0;
+    await this.workspaceSync;
     await this.initialize(root);
     fs.rmSync(path.join(root, ".vortex-index-generation.json"), { force: true });
     this.bm25Index = new BM25Index();
@@ -230,23 +239,7 @@ export class Indexer {
 
     await this.store.rebuildDependencyEdges();
 
-    // ── Persist indices ──
-    // Save BM25
-    const bm25Path = path.join(root, ".vortex-bm25.json");
-    const indexData = this.bm25Index.exportIndex();
-    const bm25TempPath = `${bm25Path}.tmp`;
-    fs.writeFileSync(bm25TempPath, JSON.stringify(indexData));
-    fs.renameSync(bm25TempPath, bm25Path);
-
-    // Save HNSW
-    this.store.saveHnswIndex(root);
-
-    const nextGeneration = (await getIndexGeneration(this.db)) + 1;
-    const generationPath = path.join(root, ".vortex-index-generation.json");
-    const generationTempPath = `${generationPath}.tmp`;
-    fs.writeFileSync(generationTempPath, JSON.stringify({ generation: nextGeneration }));
-    fs.renameSync(generationTempPath, generationPath);
-    await setIndexGeneration(nextGeneration, this.db);
+    await this.persistSearchIndexes((await getIndexGeneration(this.db)) + 1, true);
 
     return {
       filesProcessed: scannedFiles.length,
@@ -285,20 +278,65 @@ export class Indexer {
    *
    * If BM25 index is empty, attempts to recover from persisted file or rebuild from DB.
    */
-  async hybridSearch(query: string, limit: number = 10): Promise<RetrievalResult[]> {
+  async hybridSearch(query: string, limit: number = 10, signal?: AbortSignal): Promise<RetrievalResult[]> {
+    signal?.throwIfAborted();
     if (!query.trim()) return [];
     const retriever = await this.prepareHybridRetriever();
+    signal?.throwIfAborted();
     return retriever.search(query, { topK: limit });
   }
 
   async plannedHybridSearch(query: string, limit: number = 20, expand = false): Promise<RetrievalResult[]> {
     if (!query.trim()) return [];
     const retriever = await this.prepareHybridRetriever();
-    const planner = new QueryPlanner(expand ? query => new IntelligenceAgent().expandQuery(query) : undefined);
+    const planner = new QueryPlanner(expand ? query => new IntelligenceAgent(undefined, this.root).expandQuery(query) : undefined);
     return plannedHybridSearch(query, retriever, planner, { topK: limit, profile: { finalChunks: limit } });
   }
 
+  syncWorkspaceFiles(files: readonly string[], previousGeneration?: number): Promise<string> {
+    const pending = Promise.resolve(this.workspaceSync).then(async () => {
+      await this.initialize();
+      await this.updateWorkspaceFiles(files, previousGeneration);
+      return " (Successfully synced to Project Memory/RAG)";
+    }).catch(error => ` (Warning: Failed to sync to RAG: ${(error as Error).message})`);
+    this.workspaceSync = pending;
+    void pending.then(() => {
+      if (this.workspaceSync === pending) this.workspaceSync = undefined;
+    });
+    return pending;
+  }
+
+  private async updateWorkspaceFiles(files: readonly string[], previousGeneration?: number): Promise<void> {
+    const generation = await getIndexGeneration(this.db);
+    const marker = readIndexMarker(this.root);
+    const pendingFiles = marker?.pendingFiles ?? [];
+    const scope = new WorkspaceAccess(this.root);
+    const changedFiles = new Set([...pendingFiles, ...files].map(file => scope.resolveWrite(file)));
+    if (changedFiles.size === 0) return;
+
+    const canUpdate = generation === previousGeneration && marker?.generation === generation && pendingFiles.length > 0;
+    const persistedBM25 = canUpdate ? await this.readBM25Snapshot() : undefined;
+    if (persistedBM25) {
+      this.bm25Index = persistedBM25;
+      await this.store.initHnswIndex(this.root);
+    }
+    for (const file of changedFiles) {
+      await applyWorkspaceFile(file, this.store, {
+        embedChunks: chunks => this.getEmbedder().embedChunks(chunks),
+      }, persistedBM25, this.root, false);
+    }
+    await this.store.rebuildDependencyEdges();
+
+    if (generation !== await getIndexGeneration(this.db) ||
+        JSON.stringify(marker) !== JSON.stringify(readIndexMarker(this.root))) {
+      throw new Error("The project index changed during file synchronization.");
+    }
+    if (!persistedBM25) await this.rebuildSearchIndexes();
+    await this.persistSearchIndexes(generation + 1, true, { marker });
+  }
+
   private async prepareHybridRetriever(): Promise<HybridRetriever> {
+    await this.workspaceSync;
     await this.initialize();
     const rebuilt = await this.ensureIndexConsistency();
     if (!rebuilt) {
@@ -321,33 +359,53 @@ export class Indexer {
   }
 
   private async ensureIndexConsistency(): Promise<boolean> {
+    const marker = readIndexMarker(this.root);
+    const pendingFiles = marker?.pendingFiles;
+    if (pendingFiles?.length) {
+      await this.updateWorkspaceFiles(pendingFiles);
+      return true;
+    }
     const generation = await getIndexGeneration(this.db);
-    const generationPath = path.join(this.root, ".vortex-index-generation.json");
     const persistedBM25 = await this.readPersistedBM25(generation);
     if (persistedBM25) {
       this.bm25Index = persistedBM25;
       return false;
     }
 
-    const allChunks = await this.store.loadAllChunks();
-    this.bm25Index.rebuild(allChunks);
+    await this.rebuildSearchIndexes();
+    await this.persistSearchIndexes(generation, false, { marker });
+    return true;
+  }
+
+  private async rebuildSearchIndexes(): Promise<void> {
+    this.bm25Index.rebuild(await this.store.loadAllChunks());
     try {
       await this.store.rebuildHnswFromDB();
-      this.store.saveHnswIndex(this.root);
     } catch (error) {
       this.store = new VectorStore(undefined, this.db);
       if (process.env.DEBUG) console.warn("[Indexer] Using exact vector search:", error);
     }
+  }
 
+  private async persistSearchIndexes(
+    generation: number,
+    advance: boolean,
+    expected?: { marker: ReturnType<typeof readIndexMarker> },
+  ): Promise<void> {
+    const assertMarker = () => {
+      if (expected && JSON.stringify(expected.marker) !== JSON.stringify(readIndexMarker(this.root))) {
+        throw new Error("The project index changed before publication.");
+      }
+    };
+    assertMarker();
     const bm25Path = path.join(this.root, ".vortex-bm25.json");
     const bm25TempPath = `${bm25Path}.tmp`;
     fs.writeFileSync(bm25TempPath, JSON.stringify(this.bm25Index.exportIndex()));
     fs.renameSync(bm25TempPath, bm25Path);
-
-    const generationTempPath = `${generationPath}.tmp`;
-    fs.writeFileSync(generationTempPath, JSON.stringify({ generation }));
-    fs.renameSync(generationTempPath, generationPath);
-    return true;
+    this.store.saveHnswIndex(this.root);
+    if (advance) await setIndexGeneration(generation, this.db);
+    assertMarker();
+    writeIndexMarker(this.root, { generation });
   }
 
   private resolveRoot(cwd: string): string {
@@ -363,15 +421,22 @@ export class Indexer {
   }
 
   async needsRecovery(cwd = this.root): Promise<boolean> {
+    await this.workspaceSync;
     await this.initialize(this.resolveRoot(cwd));
+    const pending = readIndexMarker(this.root)?.pendingFiles;
+    if (pending?.length) await this.updateWorkspaceFiles(pending);
     if (await this.store.getChunkCount() === 0) return true;
     return !(await this.readPersistedBM25(await getIndexGeneration(this.db)));
   }
 
   private async readPersistedBM25(generation: number): Promise<BM25Index | undefined> {
+    const marker = readIndexMarker(this.root);
+    if (marker?.generation !== generation || marker.pendingFiles?.length) return;
+    return this.readBM25Snapshot();
+  }
+
+  private async readBM25Snapshot(): Promise<BM25Index | undefined> {
     try {
-      const marker = JSON.parse(fs.readFileSync(path.join(this.root, ".vortex-index-generation.json"), "utf8"));
-      if (marker.generation !== generation) return;
       const index = new BM25Index();
       index.importIndex(JSON.parse(fs.readFileSync(path.join(this.root, ".vortex-bm25.json"), "utf8")));
       if (index.documentCount === await this.store.getChunkCount()) return index;

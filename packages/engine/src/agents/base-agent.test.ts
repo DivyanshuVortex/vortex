@@ -279,6 +279,25 @@ test("reactLoop bounds observation history and enforces run deadline", async () 
   assert.ok(deadlineOut.summary.includes("exceeded deadline"));
 });
 
+test("the run deadline aborts an in-flight model call", async () => {
+  class WaitingAgent extends TestAgent {
+    protected override async generateWithRetry(
+      _prompt: string,
+      _retries?: number,
+      signal?: AbortSignal,
+    ): Promise<string> {
+      assert.ok(signal);
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }
+  }
+  const agent = new WaitingAgent();
+  agent.registerTools([{ name: "noop", description: "noop", async execute() { return "ok"; } }]);
+  const result = await agent.run({ diff: "deadline fixture", contextChunks: [] }, { deadlineMs: 10 });
+  assert.match(result.summary, /exceeded deadline.*INCOMPLETE/);
+});
+
 test("BaseAgent constructor accepts GROQ_API_KEY without GEMINI_API_KEY", () => {
   const prevGemini = process.env.GEMINI_API_KEY;
   const prevGroq = process.env.GROQ_API_KEY;
@@ -392,4 +411,255 @@ test("FINAL_ANSWER returns after successful verification", async () => {
     verifyCommand: 'node -e "process.exit(0)"', maxSteps: 1,
   });
   assert.equal(result.summary, "FINAL_ANSWER: verified");
+  assert.equal(result.runOutcome?.status, "COMPLETE");
+  assert.equal(result.runOutcome?.iterations, 1);
+  assert.equal(agent.promptsReceived.length, 1);
+});
+
+test("FINAL_ANSWER inside code blocks or mixed with tool calls does not short-circuit", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vortex-final-"));
+  const prevCwd = process.cwd();
+  try {
+    fs.writeFileSync(path.join(dir, "target.txt"), "initial");
+    const agent = new TestAgent([
+      "Here is an example:\n```md\nFINAL_ANSWER: not done yet\n```",
+      `<tool_call><name>read_file</name><path>target.txt</path></tool_call>\nFINAL_ANSWER: premature`,
+      `<state_update><verdict>COMPLETE</verdict></state_update>`,
+    ]);
+    let toolExecutions = 0;
+    agent.registerTools([
+      new FileReadTool(dir),
+      {
+        name: "write_file",
+        description: "write",
+        effect: "mutate",
+        workspaceRoot: dir,
+        async execute() { return "ok"; },
+      },
+    ]);
+    const origRead = FileReadTool.prototype.executeStructured;
+    const result = await agent.run(
+      { diff: "read then finish", contextChunks: [] },
+      {
+        onToolCall: () => { toolExecutions++; },
+      }
+    );
+    void origRead;
+    assert.equal(toolExecutions, 1);
+    assert.equal(result.runOutcome?.status, "COMPLETE");
+    assert.equal(result.runOutcome?.iterations, 2);
+    assert.equal(agent.promptsReceived.length, 2);
+  } finally {
+    process.chdir(prevCwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("terminal incomplete outcomes stop immediately without extra model calls and clone initialState", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vortex-terminal-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const initialState = {
+    evidence: { filesRead: ["preloaded.ts"], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "LOW" as const },
+    plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+    execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+    verification: { contractItems: [], passed: [], failed: [] },
+    verdict: "IN_PROGRESS" as const,
+  };
+
+  // 1. Explicit INCOMPLETE stops immediately without extra model call
+  const explicitAgent = new TestAgent(["<state_update><verdict>INCOMPLETE</verdict></state_update>\nBlocked on missing spec."]);
+  explicitAgent.registerTools([{ name: "noop", description: "noop", async execute() { return "ok"; } }]);
+  const explicitRes = await explicitAgent.run({ diff: "blocked", contextChunks: [] }, { initialState });
+  assert.equal(explicitRes.runOutcome?.status, "INCOMPLETE");
+  assert.equal(explicitRes.runOutcome?.iterations, 1);
+  assert.equal(explicitAgent.promptsReceived.length, 1);
+  assert.deepEqual(initialState.evidence.filesRead, ["preloaded.ts"]);
+  assert.equal(initialState.verdict, "IN_PROGRESS");
+
+  // 2. Three consecutive failing tool batches stop immediately without extra model call
+  const failingAgent = new TestAgent([
+    JSON.stringify({ name: "fail_tool", args: {} }),
+    JSON.stringify({ name: "fail_tool", args: {} }),
+    JSON.stringify({ name: "fail_tool", args: {} }),
+  ]);
+  failingAgent.registerTools([{
+    name: "fail_tool",
+    description: "fails",
+    effect: "mutate",
+    async executeStructured() { return { status: "error", output: "Error: boom" }; },
+    async execute() { return "Error: boom"; },
+  }]);
+  const failRes = await failingAgent.run({ diff: "fail 3 times", contextChunks: [] });
+  assert.equal(failRes.runOutcome?.status, "INCOMPLETE");
+  assert.match(failRes.runOutcome?.reason ?? "", /3 consecutive/);
+  assert.equal(failRes.runOutcome?.iterations, 3);
+  assert.equal(failingAgent.promptsReceived.length, 3);
+
+  // 3. Exhausted turn budget stops without extra model call
+  const maxTurnAgent = new TestAgent([
+    JSON.stringify({ name: "noop", args: {} }),
+    JSON.stringify({ name: "noop", args: {} }),
+  ]);
+  maxTurnAgent.registerTools([{ name: "noop", description: "noop", effect: "read", async execute() { return "ok"; } }]);
+  const maxRes = await maxTurnAgent.run({ diff: "exhaust turns", contextChunks: [] }, { maxSteps: 2 });
+  assert.equal(maxRes.runOutcome?.status, "INCOMPLETE");
+  assert.equal(maxRes.runOutcome?.iterations, 2);
+  assert.equal(maxTurnAgent.promptsReceived.length, 2);
+});
+
+test("records filesModified and commandsRun while keeping filesRead derived from observed reads", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vortex-exec-state-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "app.ts"), "export const x = 1;\n");
+
+  const agent = new TestAgent([
+    JSON.stringify({ name: "read_file", args: { path: "app.ts" } }),
+    JSON.stringify({ name: "replace_in_file", args: { path: "app.ts", target: "x = 1", replacement: "x = 2" } }),
+    JSON.stringify({ name: "shell_execute", args: { command: "echo hi" } }),
+    "FINAL_ANSWER: updated",
+  ]);
+  agent.registerTools([
+    new FileReadTool(dir),
+    {
+      name: "replace_in_file",
+      description: "edit",
+      effect: "mutate",
+      workspaceRoot: dir,
+      async execute() { return "ok"; },
+      async executeStructured() {
+        fs.writeFileSync(path.join(dir, "app.ts"), "export const x = 2;\n");
+        return { status: "ok", output: "Success: edited" };
+      },
+    },
+    {
+      name: "shell_execute",
+      description: "shell",
+      effect: "mutate",
+      workspaceRoot: dir,
+      async execute() { return "hi"; },
+      async executeStructured() { return { status: "ok", output: "STDOUT:\nhi" }; },
+    },
+  ]);
+
+  const res = await agent.run({ diff: "update app", contextChunks: [] });
+  assert.equal(res.runOutcome?.status, "COMPLETE");
+  assert.deepEqual(res.runOutcome?.state.evidence.filesRead, ["app.ts"]);
+  assert.deepEqual(res.runOutcome?.state.execution.filesModified, ["app.ts"]);
+  assert.deepEqual(res.runOutcome?.state.execution.commandsRun, ["echo hi"]);
+});
+
+test("verification runs in agent rootDir, supports fail-then-repair, fails on last turn, and aborts on deadline", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vortex-verify-cwd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "flag.txt"), "bad");
+
+  class ScopedAgent extends BaseAgent {
+    readonly name = "ScopedAgent";
+    readonly systemPrompt = "test";
+    public promptsReceived: string[] = [];
+    private responses: string[];
+    constructor(responses: string[], rootDir: string) {
+      super("test-gemini-key", rootDir);
+      this.responses = [...responses];
+    }
+    protected buildPrompt(input: AgentInput): string { return input.diff; }
+    protected parseOutput(rawResponse: string): AgentOutput {
+      return { agentName: this.name, findings: [], summary: rawResponse };
+    }
+    protected override async generateWithRetry(prompt: string): Promise<string> {
+      this.promptsReceived.push(prompt);
+      return this.responses.shift() ?? "FINAL_ANSWER: done";
+    }
+  }
+
+  // 1. Runs in rootDir and repairs after verification failure
+  const repairAgent = new ScopedAgent([
+    "FINAL_ANSWER: try 1",
+    JSON.stringify({ name: "fix_flag", args: {} }),
+    "FINAL_ANSWER: fixed",
+  ], dir);
+  repairAgent.registerTools([{
+    name: "fix_flag",
+    description: "fix",
+    effect: "mutate",
+    workspaceRoot: dir,
+    async execute() {
+      fs.writeFileSync(path.join(dir, "flag.txt"), "good");
+      return "ok";
+    },
+  }]);
+  const verifyCmd = `node -e "const fs=require('fs'); process.exit(fs.readFileSync('flag.txt','utf8')==='good'?0:1)"`;
+  const repaired = await repairAgent.run({ diff: "repair", contextChunks: [] }, { verifyCommand: verifyCmd, maxSteps: 4 });
+  assert.equal(repaired.runOutcome?.status, "COMPLETE");
+  assert.equal(repaired.runOutcome?.iterations, 3);
+  assert.match(repairAgent.promptsReceived[1]!, /Verification FAILED/);
+
+  // 2. Long-running verifyCommand is aborted by deadlineMs
+  const slowVerifyAgent = new ScopedAgent(["FINAL_ANSWER: try slow verify"], dir);
+  slowVerifyAgent.registerTools([{ name: "noop", description: "noop", async execute() { return "ok"; } }]);
+  const start = Date.now();
+  const timedOut = await slowVerifyAgent.run(
+    { diff: "slow verify", contextChunks: [] },
+    { verifyCommand: `node -e "setInterval(() => {}, 1000)"`, deadlineMs: 120, maxSteps: 2 }
+  );
+  assert.ok(Date.now() - start < 2000);
+  assert.equal(timedOut.runOutcome?.status, "INCOMPLETE");
+  assert.match(timedOut.summary, /exceeded deadline.*INCOMPLETE/);
+});
+
+test("parseXmlToolBlock reports mismatched or unclosed tags clearly and excludes raw tool XML from incomplete summaries", async () => {
+  const mismatchedXml = `<state_update><confidence>HIGH</confidence></state_update>
+<tool_call>
+  <name>replace_in_file</name>
+  <path>src/Home.tsx</path>
+  <target><![CDATA[  const a = 1;]]></replacement>
+  <replacement><![CDATA[  const a = 2;]]></replacement>
+</tool_call>`;
+
+  const agent = new TestAgent([
+    mismatchedXml,
+    `<tool_call><name>replace_in_file</name><path>src/Home.tsx</path><target>unclosed`,
+    mismatchedXml,
+  ]);
+  const observedToolErrors: string[] = [];
+  agent.registerTools([{
+    name: "replace_in_file",
+    description: "edit",
+    effect: "mutate",
+    async execute() { assert.fail("Malformed tool call must not execute tool"); },
+  }]);
+
+  const res = await agent.run(
+    { diff: "edit Home.tsx", contextChunks: [] },
+    { onToolResult: (_name, output) => observedToolErrors.push(output) }
+  );
+
+  assert.equal(res.runOutcome?.status, "INCOMPLETE");
+  assert.equal(observedToolErrors.length, 3);
+  assert.match(observedToolErrors[0]!, /Malformed XML.*<target>.*<\/target>.*<\/replacement>/);
+  assert.match(observedToolErrors[1]!, /Malformed XML.*unclosed <tool_call>/);
+  assert.ok(!res.summary.includes("<name>replace_in_file</name>"));
+  assert.ok(!res.summary.includes("const a = 1;"));
+});
+
+test("extractToolCalls preserves leading indentation in target and replacement without CDATA", () => {
+  const agent = new TestAgent();
+  const xml = `<tool_call>
+  <name>replace_in_file</name>
+  <path>src/app.ts</path>
+  <target>
+    const x = 1;
+    const y = 2;
+  </target>
+  <replacement>
+    const x = 10;
+      const y = 20;
+  </replacement>
+</tool_call>`;
+
+  const calls = agent.extractToolCallsForTest(xml);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.args.target, "    const x = 1;\n    const y = 2;");
+  assert.equal(calls[0]!.args.replacement, "    const x = 10;\n      const y = 20;");
 });

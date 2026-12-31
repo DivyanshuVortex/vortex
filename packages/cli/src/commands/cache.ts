@@ -8,8 +8,8 @@ cacheCommand
   .description("View LLM cache statistics")
   .action(async () => {
     try {
-      const { LLMCacheManager } = await import("@vortex/engine");
-      const stats = await LLMCacheManager.getStats();
+      const { Indexer, LLMCacheManager } = await import("@vortex/engine");
+      const stats = await LLMCacheManager.getStats(new Indexer().workspaceRoot);
       console.log("\nLLM Cache Statistics\n");
       console.log(`Entries:    ${stats.entries.toLocaleString()}`);
       console.log(`Saved API Calls: ${stats.hits.toLocaleString()}`);
@@ -25,8 +25,8 @@ cacheCommand
   .description("Clear all entries from the LLM cache")
   .action(async () => {
     try {
-      const { LLMCacheManager } = await import("@vortex/engine");
-      await LLMCacheManager.clearCache();
+      const { Indexer, LLMCacheManager } = await import("@vortex/engine");
+      await LLMCacheManager.clearCache(new Indexer().workspaceRoot);
       console.log("✅ LLM Cache cleared successfully.");
     } catch (err) {
       console.error("Failed to clear LLM cache:", err);

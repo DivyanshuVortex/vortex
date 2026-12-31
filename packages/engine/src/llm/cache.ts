@@ -1,4 +1,4 @@
-import { prisma } from "@vortex/db";
+import { findProjectRoot, openDatabase } from "@vortex/db";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -28,7 +28,33 @@ const SESSION_CACHE_TTL_MS = 15 * 60 * 1000;
 
 export class LLMCacheManager {
   private static sessionCache = new Map<string, SessionCacheEntry>();
-  private static workingModel: WorkingModelEntry | null = null;
+  private static workingModels = new Map<string, WorkingModelEntry>();
+  private static databases = new Map<string, ReturnType<typeof openDatabase>>();
+
+  private static projectRoot(rootDir = process.cwd()): string {
+    const absolute = path.resolve(rootDir);
+    try {
+      return findProjectRoot(fs.realpathSync(absolute));
+    } catch {
+      return absolute;
+    }
+  }
+
+  private static sessionKey(key: string, rootDir?: string): string {
+    return `${this.projectRoot(rootDir)}\0${key}`;
+  }
+
+  private static database(root: string): ReturnType<typeof openDatabase> {
+    let db = this.databases.get(root);
+    if (!db) {
+      db = openDatabase(root).catch(error => {
+        this.databases.delete(root);
+        throw error;
+      });
+      this.databases.set(root, db);
+    }
+    return db;
+  }
 
   /**
    * Generates a deterministic SHA-256 cache key.
@@ -62,7 +88,8 @@ export class LLMCacheManager {
     return { key, promptHash, contextHash };
   }
 
-  private static getSessionEntry(key: string): string | null {
+  private static getSessionEntry(cacheKey: string, rootDir?: string): string | null {
+    const key = this.sessionKey(cacheKey, rootDir);
     const entry = this.sessionCache.get(key);
     if (!entry) return null;
 
@@ -77,7 +104,8 @@ export class LLMCacheManager {
     return entry.value;
   }
 
-  private static setSessionEntry(key: string, value: string): void {
+  private static setSessionEntry(cacheKey: string, value: string, rootDir?: string): void {
+    const key = this.sessionKey(cacheKey, rootDir);
     if (this.sessionCache.has(key)) {
       this.sessionCache.delete(key);
     } else if (this.sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
@@ -97,22 +125,23 @@ export class LLMCacheManager {
    * Retrieves a cached response if it exists.
    * Updates lastAccessedAt and hitCount on cache hit.
    */
-  public static async getCache(key: string): Promise<string | null> {
-    const sessionHit = this.getSessionEntry(key);
+  public static async getCache(key: string, rootDir?: string): Promise<string | null> {
+    const sessionHit = this.getSessionEntry(key, rootDir);
     if (sessionHit !== null) {
       return sessionHit;
     }
 
     try {
-      const entry = await prisma.lLMCache.findUnique({
+      const db = await this.database(this.projectRoot(rootDir));
+      const entry = await db.lLMCache.findUnique({
         where: { key },
       });
 
       if (!entry) return null;
 
-      this.setSessionEntry(key, entry.response);
+      this.setSessionEntry(key, entry.response, rootDir);
 
-      prisma.lLMCache
+      db.lLMCache
         .update({
           where: { key },
           data: {
@@ -139,11 +168,12 @@ export class LLMCacheManager {
     promptHash: string;
     contextHash: string;
     commitHash?: string;
-  }): Promise<void> {
-    this.setSessionEntry(data.key, data.response);
+  }, rootDir?: string): Promise<void> {
+    this.setSessionEntry(data.key, data.response, rootDir);
 
     try {
-      await prisma.lLMCache.upsert({
+      const db = await this.database(this.projectRoot(rootDir));
+      await db.lLMCache.upsert({
         where: { key: data.key },
         create: {
           key: data.key,
@@ -159,7 +189,7 @@ export class LLMCacheManager {
         },
       });
 
-      this.cleanupOldCache().catch(() => {});
+      this.cleanupOldCache(db).catch(() => {});
     } catch (err) {
       console.warn("Failed to write to LLM Cache:", err);
     }
@@ -168,50 +198,52 @@ export class LLMCacheManager {
   /**
    * Clears all entries from the cache.
    */
-  public static async clearCache(): Promise<void> {
-    this.sessionCache.clear();
-    this.workingModel = null;
-    await prisma.lLMCache.deleteMany();
+  public static async clearCache(rootDir?: string): Promise<void> {
+    const root = this.projectRoot(rootDir);
+    const db = await this.database(root);
+    await db.lLMCache.deleteMany();
+    for (const key of this.sessionCache.keys()) {
+      if (key.startsWith(`${root}\0`)) this.sessionCache.delete(key);
+    }
+    this.workingModels.delete(root);
   }
 
-  /**
-   * Gets the last successfully working model within the last 15 minutes.
-   */
-  public static async getWorkingModel(): Promise<string | null> {
-    if (!this.workingModel) return null;
-    if (Date.now() >= this.workingModel.expiresAt) {
-      this.workingModel = null;
+  public static async getWorkingModel(rootDir?: string): Promise<string | null> {
+    const root = this.projectRoot(rootDir);
+    const entry = this.workingModels.get(root);
+    if (!entry) return null;
+    if (Date.now() >= entry.expiresAt) {
+      this.workingModels.delete(root);
       return null;
     }
-    return this.workingModel.model;
+    return entry.model;
   }
 
-  /**
-   * Caches the successfully working model in memory.
-   */
-  public static async setWorkingModel(model: string): Promise<void> {
-    this.workingModel = {
+  public static async setWorkingModel(model: string, rootDir?: string): Promise<void> {
+    this.workingModels.set(this.projectRoot(rootDir), {
       model,
       expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
-    };
+    });
   }
 
   /**
    * Returns cache statistics.
    */
-  public static async getStats(): Promise<{
+  public static async getStats(rootDir?: string): Promise<{
     entries: number;
     hits: number;
     storage: number;
   }> {
-    const entries = await prisma.lLMCache.count();
-    const result = await prisma.lLMCache.aggregate({
+    const root = this.projectRoot(rootDir);
+    const db = await this.database(root);
+    const entries = await db.lLMCache.count();
+    const result = await db.lLMCache.aggregate({
       _sum: { hitCount: true },
     });
 
     let storageBytes = 0;
     try {
-      const dbPath = path.resolve(process.cwd(), ".vortex.db");
+      const dbPath = path.join(root, ".vortex.db");
       if (fs.existsSync(dbPath)) {
         storageBytes = fs.statSync(dbPath).size;
       }
@@ -229,11 +261,11 @@ export class LLMCacheManager {
   /**
    * Deletes cache entries older than 14 days.
    */
-  private static async cleanupOldCache(): Promise<void> {
+  private static async cleanupOldCache(db: Awaited<ReturnType<typeof openDatabase>>): Promise<void> {
     const fourteenDaysAgo = new Date();
     fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
 
-    await prisma.lLMCache.deleteMany({
+    await db.lLMCache.deleteMany({
       where: {
         lastAccessedAt: {
           lt: fourteenDaysAgo,

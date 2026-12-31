@@ -17,7 +17,7 @@ export async function searchCommand(options: any) {
   try {
     spinner.text = options.expandQuery ? "Expanding query and running parallel hybrid search..." : "Running hybrid search (vector + BM25 + cross-encoder)...";
     
-    const agent = new IntelligenceAgent();
+    const agent = new IntelligenceAgent(undefined, indexer.workspaceRoot);
     const uniqueResults = await indexer.plannedHybridSearch(
       options.query,
       parseInt(options.limit, 10),
@@ -31,10 +31,13 @@ export async function searchCommand(options: any) {
     
     spinner.text = `Found ${uniqueResults.length} relevant code chunks. Analyzing with AI engine...`;
     
-    const memoryService = new MemoryService();
-    const memories = await memoryService.recallRelevantMemories(options.query, 3);
+    const memoryService = new MemoryService(indexer.workspaceRoot);
+    const memories = await memoryService.recallRelevantMemories(options.query, 3).catch(error => {
+      if (process.env.DEBUG) console.warn("Could not recall project memory:", error);
+      return [];
+    });
     
-    const answer = await agent.answerQueryWithContext(options.query, uniqueResults.map(r => r.chunk));
+    const answer = await agent.answerQueryWithContext(options.query, uniqueResults.map(r => r.chunk), memories);
     
     spinner.succeed("Analysis complete!\n");
     

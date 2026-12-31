@@ -16,7 +16,7 @@ export class GrepTool implements AgentTool {
   name = "grep_search";
   readonly effect = "read" as const;
   description =
-    'Search the local codebase for a text pattern. Args: {"pattern": "search text", "path": "optional subdirectory"}. Returns matching lines with file paths and line numbers.';
+    'Search workspace text files with a basic regular expression. Args: {"pattern": "search pattern", "path": "optional file or subdirectory"}. Returns matching lines with file paths and line numbers.';
 
   private cwd: string;
   private maxResults: number;
@@ -42,7 +42,7 @@ export class GrepTool implements AgentTool {
     try {
       const result = await runProcess({
         executable: "grep",
-        args: ["-rn", "--include=*.ts", "--include=*.tsx", "--include=*.js", "--include=*.jsx",
+        args: ["-rnI", "--exclude=.env*", "--exclude=.vortex*",
           "--exclude-dir=node_modules", "--exclude-dir=dist", "--exclude-dir=.git",
           "--", pattern, new WorkspaceAccess(this.cwd).resolveRead(searchPath)],
         cwd: this.cwd,
@@ -67,7 +67,7 @@ export class GrepTool implements AgentTool {
 
       return {
         status: "ok",
-        truncated: allLines.length > this.maxResults,
+        truncated: result.truncated || allLines.length > this.maxResults,
         output: `Found ${lines.length} matches for "${pattern}":\n${lines.join("\n")}`,
       };
     } catch (err: any) {

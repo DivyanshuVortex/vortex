@@ -66,12 +66,13 @@ export async function reviewCommand(options: any) {
     const diffLines = diff.split('\n').filter(l => l.startsWith('+++') || l.startsWith('---')).length / 2 || 1;
     spinner.succeed(`Fetched diff  ·  ~${Math.floor(diffLines)} files changed`);
 
-    const agent = new IntelligenceAgent();
     const indexer = new Indexer();
+    const root = indexer.workspaceRoot;
+    const agent = new IntelligenceAgent(undefined, root);
 
-    if (await indexer.needsRecovery(process.cwd())) {
+    if (await indexer.needsRecovery(root)) {
       spinner.start("Recovering repository indices...");
-      await indexer.indexRepository(process.cwd());
+      await indexer.indexRepository(root);
     }
 
     spinner.start("Extracting architectural queries from diff...");
@@ -92,17 +93,21 @@ export async function reviewCommand(options: any) {
     );
 
     spinner.text = "Checking memory for relevant past reviews...";
-    const memoryService = new MemoryService();
+    const memoryService = new MemoryService(root);
     const memories = await memoryService.recallRelevantMemories(
       `PR review ${queries.join(" ")}`,
       3
-    );
+    ).catch(error => {
+      if (process.env.DEBUG) console.warn("Could not recall project memory:", error);
+      return [];
+    });
 
     spinner.text = `Running multi-agent review (Security, Architecture, Synthesis)...`;
     const review = await agent.generateMultiAgentReview(
       diff,
       uniqueChunks,
-      memories
+      memories,
+      root,
     );
 
     spinner.stop();

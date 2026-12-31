@@ -1,4 +1,4 @@
-import { prisma } from "@vortex/db";
+import { openDatabase } from "@vortex/db";
 import { LocalEmbedder } from "@vortex/retrieval";
 import { cosineSimilarity, createQueryChunk } from "@vortex/shared";
 import { OrchestratedReview } from "../agents/types";
@@ -28,7 +28,7 @@ import { OrchestratedReview } from "../agents/types";
 export class MemoryService {
   private embedder: LocalEmbedder;
 
-  constructor() {
+  constructor(private readonly rootDir = process.cwd()) {
     this.embedder = new LocalEmbedder();
   }
 
@@ -46,8 +46,10 @@ export class MemoryService {
     repo: string,
     review: OrchestratedReview
   ): Promise<void> {
+    const db = await openDatabase(this.rootDir);
+
     // 1. Store in ReviewHistory for structured queries
-    await prisma.reviewHistory.create({
+    await db.reviewHistory.create({
       data: {
         prNumber,
         owner,
@@ -75,7 +77,7 @@ export class MemoryService {
       // Embedding generation failed — store without embedding
     }
 
-    await prisma.memory.create({
+    await db.memory.create({
       data: {
         type: "review_summary",
         content: memoryContent,
@@ -97,6 +99,7 @@ export class MemoryService {
     source: string,
     tags: string[]
   ): Promise<void> {
+    const db = await openDatabase(this.rootDir);
     let embedding: string | undefined;
     try {
       const embeddings = await this.embedder.embedChunks([
@@ -109,7 +112,7 @@ export class MemoryService {
       // Continue without embedding
     }
 
-    await prisma.memory.create({
+    await db.memory.create({
       data: { type, content, source, tags: JSON.stringify(tags), embedding },
     });
   }
@@ -127,6 +130,7 @@ export class MemoryService {
     limit: number = 5
   ): Promise<string[]> {
     if (limit <= 0) return [];
+    const db = await openDatabase(this.rootDir);
 
     let queryEmbedding: number[] | null = null;
     try {
@@ -144,7 +148,7 @@ export class MemoryService {
       let cursorId: string | undefined;
 
       while (true) {
-        const page = await prisma.memory.findMany({
+        const page = await db.memory.findMany({
           select: {
             id: true,
             content: true,
@@ -192,7 +196,7 @@ export class MemoryService {
       return topK.map((item) => item.content);
     }
 
-    const recent = await prisma.memory.findMany({
+    const recent = await db.memory.findMany({
       take: limit,
       orderBy: { createdAt: "desc" },
       select: { content: true, source: true, type: true },
@@ -211,7 +215,8 @@ export class MemoryService {
     repo: string,
     limit: number = 10
   ): Promise<any[]> {
-    return prisma.reviewHistory.findMany({
+    const db = await openDatabase(this.rootDir);
+    return db.reviewHistory.findMany({
       where: { owner, repo },
       take: limit,
       orderBy: { createdAt: "desc" },

@@ -60,7 +60,8 @@ export class EditJournal {
     all: boolean,
     approve: (files: string[]) => Promise<boolean>,
     signal?: AbortSignal,
-  ): Promise<{ restored: string[]; error?: string }> {
+    trackPendingFiles = false,
+  ): Promise<{ restored: string[]; error?: string; previousGeneration?: number }> {
     const restored: string[] = [];
     if (signal?.aborted) return { restored, error: "Undo aborted." };
 
@@ -75,6 +76,7 @@ export class EditJournal {
       return { restored, error: "Edit history changed while approval was pending. Retry undo." };
     }
 
+    let previousGeneration: number | undefined;
     while (this.entries.length > first) {
       const entry = this.entries.at(-1)!;
       const relative = path.relative(this.root, entry.file);
@@ -82,18 +84,19 @@ export class EditJournal {
         const target = this.access.resolveWrite(entry.file);
         const current = readFile(target);
         if (current === undefined || hash(current) !== entry.afterHash) {
-          return { restored, error: `${relative} changed outside the journal. Undo stopped.` };
+          return { restored, previousGeneration, error: `${relative} changed outside the journal. Undo stopped.` };
         }
 
-        invalidateWorkspaceIndex(this.root);
+        const generation = invalidateWorkspaceIndex(this.root, trackPendingFiles ? target : undefined);
+        if (restored.length === 0) previousGeneration = generation;
         if (entry.before === undefined) fs.unlinkSync(target);
         else overwriteFile(target, entry.before);
         this.entries.pop();
         restored.push(target);
       } catch (error) {
-        return { restored, error: `Could not undo ${relative}: ${(error as Error).message}` };
+        return { restored, previousGeneration, error: `Could not undo ${relative}: ${(error as Error).message}` };
       }
     }
-    return { restored };
+    return { restored, previousGeneration };
   }
 }

@@ -1,10 +1,10 @@
-import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { runProcess } from "../tools/process-runner";
 import { WorkspaceAccess } from "../tools/workspace-access";
 import { GoogleGenAI } from "@google/genai";
-import { AgentInput, AgentOutput, AgentState } from "./types";
+import { AgentInput, AgentOutput, AgentRunOutcome, AgentState } from "./types";
 import { AgentTool, ToolExecutionResult } from "../tools/tool-types";
 import { createGeminiClient, generateWithRetry as sharedGenerateWithRetry } from "../llm/llm";
 import { Prompts } from "@vortex/shared";
@@ -18,6 +18,7 @@ export interface ExtractedToolCall {
   args: Record<string, string>;
   isXml?: boolean;
   prefix?: string;
+  parseError?: string;
 }
 
 /**
@@ -47,8 +48,12 @@ export abstract class BaseAgent {
   /** Maximum tool-calling iterations as an ultimate fallback */
   protected maxToolIterations = 30;
 
-  constructor(apiKey?: string) {
+  constructor(apiKey?: string, private readonly rootDir = process.cwd()) {
     this.client = createGeminiClient(apiKey);
+  }
+
+  protected get agentRootDir(): string {
+    return this.rootDir;
   }
 
   /**
@@ -86,16 +91,46 @@ export abstract class BaseAgent {
 
     if (this.tools.length > 0 || options?.verifyCommand) {
       fullPrompt += this.buildToolSection();
-      const rawOutput = await this.reactLoop(fullPrompt, options);
-      return this.parseOutput(rawOutput);
+      const { rawOutput, runOutcome } = await this.reactLoop(fullPrompt, options);
+      const parsed = this.parseOutput(rawOutput);
+      return {
+        ...parsed,
+        runOutcome,
+      };
     }
 
-    const rawOutput = await this.generateWithRetry(fullPrompt);
+    const signal = options?.deadlineMs === undefined ? undefined : AbortSignal.timeout(options.deadlineMs);
+    const rawOutput = await this.generateWithRetry(fullPrompt, 3, signal);
     return this.parseOutput(rawOutput);
   }
 
   protected abstract buildPrompt(input: AgentInput): string;
   protected abstract parseOutput(rawResponse: string): AgentOutput;
+
+  private hasStandaloneFinalAnswer(response: string): boolean {
+    const stripped = response
+      .replace(/```[\s\S]*?```/g, "")
+      .replace(/`[^`\n]*`/g, "")
+      .replace(/<think>[\s\S]*?<\/think>/gi, "")
+      .replace(/<([a-zA-Z0-9_]+_)?tool_call>[\s\S]*?<\/\1tool_call>/gi, "");
+    return /\bFINAL_ANSWER\b/.test(stripped);
+  }
+
+  private formatTerminalOutput(latestSummary: string, stopNotice: string): string {
+    const trimmed = latestSummary.trim();
+    if (!trimmed) {
+      return `FINAL_ANSWER: ${stopNotice}`;
+    }
+    if (trimmed.includes(stopNotice)) {
+      return trimmed;
+    }
+    return `${trimmed}\n\n${stopNotice}`;
+  }
+
+  private normalizeModifiedPath(tool: AgentTool | undefined, rawPath: string): string {
+    const root = path.resolve(tool?.workspaceRoot ?? this.rootDir);
+    return path.relative(root, path.resolve(root, rawPath)).split(path.sep).join("/");
+  }
 
   /**
    * State-Machine Orchestration Loop.
@@ -110,7 +145,7 @@ export abstract class BaseAgent {
       maxHistoryChars?: number;
       deadlineMs?: number;
     }
-  ): Promise<string> {
+  ): Promise<{ rawOutput: string; runOutcome: AgentRunOutcome }> {
     const initialPrompt = prompt;
     const historyEntries: string[] = [];
     const maxHistoryChars = options?.maxHistoryChars ?? DEFAULT_MAX_HISTORY_CHARS;
@@ -122,27 +157,43 @@ export abstract class BaseAgent {
     }, deadlineMs);
 
     let iterations = 0;
-    let verificationPassed = false;
+    let latestSummary = "";
 
-    const state: AgentState = options?.initialState || {
-      evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "LOW" },
-      plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
-      execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
-      verification: { contractItems: [], passed: [], failed: [] },
-      verdict: "IN_PROGRESS",
+    const state: AgentState = options?.initialState
+      ? structuredClone(options.initialState)
+      : {
+          evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "LOW" },
+          plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+          execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+          verification: { contractItems: [], passed: [], failed: [] },
+          verdict: "IN_PROGRESS",
+        };
+    state.evidence.filesRead = [...this.observedFiles.keys()];
+
+    const makeIncomplete = (reason: string, summaryOverride?: string): { rawOutput: string; runOutcome: AgentRunOutcome } => {
+      state.verdict = "INCOMPLETE";
+      return {
+        rawOutput: this.formatTerminalOutput(summaryOverride ?? latestSummary, `${reason} Verdict: INCOMPLETE.`),
+        runOutcome: {
+          status: "INCOMPLETE",
+          reason,
+          iterations,
+          state,
+        },
+      };
     };
 
     try {
       while (iterations < this.maxToolIterations) {
         if (Date.now() >= deadlineAt || deadlineController.signal.aborted) {
-          state.verdict = "INCOMPLETE";
-          return `FINAL_ANSWER: Agent run exceeded deadline of ${deadlineMs}ms. Verdict: INCOMPLETE.`;
+          return makeIncomplete(`Agent run exceeded deadline of ${deadlineMs}ms.`);
         }
 
         const boundedPrompt = this.buildBoundedPrompt(initialPrompt, historyEntries, maxHistoryChars);
         const promptWithState = `${boundedPrompt}\n\nCURRENT AGENT STATE:\n\`\`\`json\n${JSON.stringify(state, null, 2)}\n\`\`\`\n\nPlease output your <state_update> and <tool_calls>. If you are completely finished, output FINAL_ANSWER in your response.`;
 
-        let response = await this.generateWithRetry(promptWithState);
+        let response = await this.generateWithRetry(promptWithState, 3, deadlineController.signal);
+        iterations++;
 
         if (process.env.DEBUG) {
           console.log(`\n[Agent Debug] Raw LLM Response (Iter ${iterations}):\n${response}\n--------------------\n`);
@@ -151,6 +202,16 @@ export abstract class BaseAgent {
         const hallucinationIndex = response.search(/^(?:\[Tool Response\]|\[System\])/m);
         if (hallucinationIndex !== -1) {
           response = response.substring(0, hallucinationIndex).trim();
+        }
+
+        const proseSummary = response
+          .replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .replace(/<state_update>[\s\S]*?<\/state_update>/gi, "")
+          .replace(/<([a-zA-Z0-9_]+_)?tool_call>[\s\S]*?<\/\1tool_call>/gi, "")
+          .replace(/<([a-zA-Z0-9_]+_)?tool_call>[\s\S]*$/gi, "")
+          .trim();
+        if (proseSummary) {
+          latestSummary = proseSummary;
         }
 
         const stateUpdateMatch = response.match(/<state_update>([\s\S]*?)<\/state_update>/i);
@@ -163,123 +224,193 @@ export abstract class BaseAgent {
             `[System - Orchestrator Intervention] You attempted to progress to planning but your confidence is LOW. You must gather more evidence before proceeding.`
           );
           state.plan.steps = [];
-          iterations++;
           continue;
         }
 
         const toolCalls = this.extractToolCalls(response);
+        const hasFinalAnswer = this.hasStandaloneFinalAnswer(response);
 
-        if (!toolCalls || toolCalls.length === 0) {
-          if (response.includes("FINAL_ANSWER")) {
-            if (!options?.verifyCommand || state.verdict === "INCOMPLETE") return response;
+        if (toolCalls.length === 0) {
+          if (state.verdict === "INCOMPLETE") {
+            return {
+              rawOutput: response,
+              runOutcome: {
+                status: "INCOMPLETE",
+                reason: state.execution.lastError || "Agent marked task as INCOMPLETE.",
+                iterations,
+                state,
+              },
+            };
+          }
+
+          if (hasFinalAnswer) {
             state.verdict = "COMPLETE";
           }
 
-          if (state.verdict !== "COMPLETE" && state.verdict !== "INCOMPLETE") {
+          if (state.verdict !== "COMPLETE") {
             if (!response.trim()) {
               historyEntries.push(`[System] Your response was completely empty. You must emit <state_update> and <tool_calls> or provide FINAL_ANSWER.`);
-              iterations++;
               continue;
             }
 
             if (response.includes("<think>") && !response.toLowerCase().includes("final") && !response.toLowerCase().includes("answer")) {
               historyEntries.push(`${response}\n\n[System] You provided a thought block but no tool calls and no FINAL_ANSWER.`);
-              iterations++;
               continue;
             }
 
             historyEntries.push(`[System] You did not call a tool and did not state FINAL_ANSWER. You must either call tools or explicitly write "FINAL_ANSWER" to complete the task.`);
-            iterations++;
-            continue;
-          }
-        }
-
-        const executed = await this.executeToolCallsOrdered(toolCalls, deadlineController.signal, options);
-        state.evidence.filesRead = [...this.observedFiles.keys()];
-        let toolResultsPrompts = "";
-        let hasError = false;
-        let lastErrorMessage = "";
-
-        for (let i = 0; i < executed.length; i++) {
-          const item = executed[i]!;
-          if (item.result.status === "error") {
-            hasError = true;
-            lastErrorMessage = item.result.output;
-          }
-          toolResultsPrompts += `\n\n[${i + 1}] ${item.name} →\n<result>\n${item.result.output}\n</result>`;
-        }
-
-        if (hasError) {
-          state.execution.consecutiveFailures += 1;
-          state.execution.lastError = lastErrorMessage;
-          if (state.execution.consecutiveFailures >= 3) {
-            state.verdict = "INCOMPLETE";
-            historyEntries.push(
-              `OBSERVATIONS (${toolCalls.length} results):${toolResultsPrompts}\n\n[System - Orchestrator Intervention] You have failed 3 consecutive times with the same or similar errors. The task is blocked. Verdict set to INCOMPLETE. Provide your FINAL_ANSWER.`
-            );
-            iterations++;
             continue;
           }
         } else {
-          state.execution.consecutiveFailures = 0;
-          state.execution.lastError = null;
-        }
+          const executed = await this.executeToolCallsOrdered(toolCalls, deadlineController.signal, options);
+          state.evidence.filesRead = [...this.observedFiles.keys()];
+          let toolResultsPrompts = "";
+          let hasError = false;
+          let lastErrorMessage = "";
 
-        if (toolCalls.length > 0) {
+          for (let i = 0; i < executed.length; i++) {
+            const item = executed[i]!;
+            const call = toolCalls[i]!;
+            const tool = this.tools.find((t) => t.name === call.name);
+
+            if (item.result.status === "error") {
+              hasError = true;
+              lastErrorMessage = item.result.output;
+            } else {
+              const isEditOrWrite =
+                call.name === "write_file" ||
+                call.name === "file_write" ||
+                call.name === "replace_in_file" ||
+                call.name === "file_edit";
+              if (isEditOrWrite && call.args.path) {
+                const modifiedPath = this.normalizeModifiedPath(tool, call.args.path);
+                if (!state.execution.filesModified.includes(modifiedPath)) {
+                  state.execution.filesModified.push(modifiedPath);
+                }
+              } else if (call.name === "shell_execute" && call.args.command) {
+                state.execution.commandsRun.push(call.args.command);
+              }
+            }
+            toolResultsPrompts += `\n\n[${i + 1}] ${item.name} →\n<result>\n${item.result.output}\n</result>`;
+          }
+
+          if (deadlineController.signal.aborted || Date.now() >= deadlineAt) {
+            return makeIncomplete(`Agent run exceeded deadline of ${deadlineMs}ms.`);
+          }
+
+          if (hasError) {
+            state.execution.consecutiveFailures += 1;
+            state.execution.lastError = lastErrorMessage;
+            if (state.execution.consecutiveFailures >= 3) {
+              return makeIncomplete(`Stopped after 3 consecutive failing tool batches: ${lastErrorMessage}`);
+            }
+            if (state.verdict === "COMPLETE") {
+              state.verdict = "IN_PROGRESS";
+            }
+          } else {
+            state.execution.consecutiveFailures = 0;
+            state.execution.lastError = null;
+            if (hasFinalAnswer && state.verdict !== "INCOMPLETE") {
+              state.verdict = "COMPLETE";
+            }
+          }
+
           historyEntries.push(`OBSERVATIONS (${toolCalls.length} results):${toolResultsPrompts}`);
+
+          if (state.verdict === "INCOMPLETE") {
+            return {
+              rawOutput: response,
+              runOutcome: {
+                status: "INCOMPLETE",
+                reason: state.execution.lastError || "Agent marked task as INCOMPLETE.",
+                iterations,
+                state,
+              },
+            };
+          }
         }
 
         if (state.verdict === "COMPLETE") {
           if (options?.verifyCommand) {
             const cmd = typeof options.verifyCommand === "string" ? options.verifyCommand : "npm run build";
+            const remainingMs = Math.max(1, deadlineAt - Date.now());
             let verifySuccess = false;
             let verifyOutput = "";
+            let verifyCancelled = false;
+
             try {
-              const env = { ...process.env };
-              delete env.NODE_ENV;
-              verifyOutput = execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], env });
-              verifySuccess = true;
+              const proc = await runProcess({
+                executable: cmd,
+                args: [],
+                cwd: this.rootDir,
+                shell: true,
+                timeoutMs: remainingMs,
+                maxOutputBytes: 1048576,
+                signal: deadlineController.signal,
+                excludeEnvKeys: ["NODE_ENV"],
+              });
+              verifyOutput = [proc.stdout, proc.stderr].filter(Boolean).join("\n");
+              verifyCancelled = proc.cancelled || deadlineController.signal.aborted;
+              if (proc.timedOut) {
+                verifyOutput += (verifyOutput ? "\n" : "") + `Verification command timed out after ${remainingMs}ms.`;
+              }
+              verifySuccess = proc.exitCode === 0 && !proc.timedOut && !verifyCancelled;
             } catch (e: any) {
-              verifyOutput = (e.stdout ? e.stdout.toString() : "") + "\n" + (e.stderr ? e.stderr.toString() : e.message);
+              verifyOutput = e?.message ? String(e.message) : String(e);
             }
-            verificationPassed = verifySuccess;
+
+            if (verifyCancelled || deadlineController.signal.aborted) {
+              return makeIncomplete(`Agent run exceeded deadline of ${deadlineMs}ms.`);
+            }
+
             if (verifySuccess) {
-              if (response.includes("FINAL_ANSWER")) return response;
-              historyEntries.push(
-                `[System - Orchestrator Intervention] You marked the task as COMPLETE. Verification succeeded.\nOutput:\n${verifyOutput}\n\nTask is verified as complete.`
-              );
-              break;
-            } else {
-              state.verdict = "IN_PROGRESS";
-              historyEntries.push(
-                `[System - Orchestrator Intervention] Verification FAILED for \`${cmd}\`. You must fix these errors before the task can be marked as complete.\nOutput:\n${verifyOutput}`
-              );
+              state.verification.passed.push(cmd);
+              return {
+                rawOutput: response,
+                runOutcome: {
+                  status: "COMPLETE",
+                  reason: "Completed and verification passed.",
+                  iterations,
+                  state,
+                },
+              };
+            }
+
+            state.verification.failed.push(cmd);
+            state.verdict = "IN_PROGRESS";
+            historyEntries.push(
+              `[System - Orchestrator Intervention] Verification FAILED for \`${cmd}\`. You must fix these errors before the task can be marked as complete.\nOutput:\n${verifyOutput}`
+            );
+
+            if (iterations >= this.maxToolIterations) {
+              return makeIncomplete(`Required verification did not pass for \`${cmd}\`.`);
             }
           } else {
-            if (response.includes("FINAL_ANSWER")) return response;
-            historyEntries.push(`[System] Orchestrator determined verdict is ${state.verdict}. Providing final response.`);
-            break;
+            return {
+              rawOutput: response,
+              runOutcome: {
+                status: "COMPLETE",
+                reason: "Agent completed task.",
+                iterations,
+                state,
+              },
+            };
           }
-        } else if (state.verdict === "INCOMPLETE") {
-          if (response.includes("FINAL_ANSWER")) return response;
-          historyEntries.push(`[System] Orchestrator determined verdict is ${state.verdict}. Providing final response.`);
-          break;
         }
-        iterations++;
       }
 
       if (Date.now() >= deadlineAt || deadlineController.signal.aborted) {
-        return `FINAL_ANSWER: Agent run exceeded deadline of ${deadlineMs}ms. Verdict: INCOMPLETE.`;
+        return makeIncomplete(`Agent run exceeded deadline of ${deadlineMs}ms.`);
       }
 
-      if (options?.verifyCommand && !verificationPassed) {
-        return "FINAL_ANSWER: Required verification did not pass. Verdict: INCOMPLETE.";
+      if (options?.verifyCommand) {
+        return makeIncomplete("Required verification did not pass.");
       }
 
-      const finalBoundedPrompt =
-        this.buildBoundedPrompt(initialPrompt, historyEntries, maxHistoryChars) +
-        "\n\n[System] Maximum iterations or Orchestrator constraint reached. Please provide your FINAL_ANSWER now.";
-      return this.generateWithRetry(finalBoundedPrompt);
+      return makeIncomplete(`Maximum iterations (${this.maxToolIterations}) reached.`);
+    } catch (error) {
+      if (!deadlineController.signal.aborted) throw error;
+      return makeIncomplete(`Agent run exceeded deadline of ${deadlineMs}ms.`);
     } finally {
       clearTimeout(deadlineTimer);
     }
@@ -331,12 +462,22 @@ export abstract class BaseAgent {
     let index = 0;
     while (index < toolCalls.length) {
       const currentCall = toolCalls[index]!;
+      if (currentCall.parseError) {
+        options?.onToolCall?.(currentCall.name, currentCall.args);
+        const result: ToolExecutionResult = { status: "error", output: currentCall.parseError };
+        results[index] = { name: currentCall.name, result };
+        options?.onToolResult?.(currentCall.name, result.output);
+        index++;
+        continue;
+      }
+
       const currentTool = this.tools.find((t) => t.name === currentCall.name);
 
       if (currentTool?.effect === "read") {
         const readBatchIndices: number[] = [];
         while (index < toolCalls.length) {
           const call = toolCalls[index]!;
+          if (call.parseError) break;
           const tool = this.tools.find((t) => t.name === call.name);
           if (tool?.effect !== "read") break;
           readBatchIndices.push(index);
@@ -516,6 +657,30 @@ export abstract class BaseAgent {
     return null;
   }
 
+  private findMismatchedClosingTag(str: string, fromIndex: number): string | null {
+    let cursor = fromIndex;
+    while (cursor < str.length) {
+      const wsMatch = str.slice(cursor).match(/^\s+/);
+      if (wsMatch) {
+        cursor += wsMatch[0].length;
+        continue;
+      }
+      if (str.startsWith("<![CDATA[", cursor)) {
+        const cdataEnd = str.indexOf("]]>", cursor + 9);
+        if (cdataEnd === -1) return null;
+        cursor = cdataEnd + 3;
+        continue;
+      }
+      const closeMatch = str.slice(cursor).match(/^<\/([a-zA-Z0-9_]+)>/);
+      return closeMatch?.[1] ?? null;
+    }
+    return null;
+  }
+
+  private preserveMultilineArgValue(rawValue: string): string {
+    return rawValue.replace(/^\r?\n/, "").replace(/\r?\n[ \t]*$/, "");
+  }
+
   private parseXmlToolBlock(blockContent: string, prefix: string): ExtractedToolCall | null {
     let name = "";
     const leadingNameMatch = blockContent.match(/^\s*([a-zA-Z0-9_]+)\s*(?=<|$)/);
@@ -547,8 +712,16 @@ export abstract class BaseAgent {
       const contentStart = openIdx + tagMatch[0].length;
       const closing = this.findClosingTag(blockContent, tagName, contentStart);
       if (!closing) {
-        pos = contentStart;
-        continue;
+        const mismatchedClose = this.findMismatchedClosingTag(blockContent, contentStart);
+        const toolLabel = name ? ` for '${name}'` : "";
+        const foundDetail = mismatchedClose ? ` (found </${mismatchedClose}> instead)` : "";
+        return {
+          name: name || "malformed_tool_call",
+          args,
+          isXml: true,
+          prefix,
+          parseError: `Error: Malformed XML in <tool_call>${toolLabel}: <${tagName}> was not closed with </${tagName}>${foundDetail}. Match every opening and closing tag, and keep replace_in_file targets short or use write_file for full rewrites.`,
+        };
       }
 
       const rawValue = blockContent.slice(contentStart, closing.contentEnd);
@@ -570,7 +743,11 @@ export abstract class BaseAgent {
 
       if (tagName === "arg_value" || (prefix && tagName === `${prefix}arg_value`)) {
         if (pendingArgKey) {
-          args[pendingArgKey] = this.decodeXmlContent(rawValue.trim());
+          const rawArg =
+            pendingArgKey === "content" || pendingArgKey === "target" || pendingArgKey === "replacement"
+              ? this.preserveMultilineArgValue(rawValue)
+              : rawValue.trim();
+          args[pendingArgKey] = this.decodeXmlContent(rawArg);
           pendingArgKey = null;
         }
         continue;
@@ -578,7 +755,9 @@ export abstract class BaseAgent {
 
       if (tagName !== "tool_call") {
         const trimmedValue =
-          tagName === "content" ? rawValue.replace(/^\n/, "").replace(/\n\s*$/, "") : rawValue.trim();
+          tagName === "content" || tagName === "target" || tagName === "replacement"
+            ? this.preserveMultilineArgValue(rawValue)
+            : rawValue.trim();
         args[tagName] = this.decodeXmlContent(trimmedValue);
       }
     }
@@ -659,6 +838,21 @@ export abstract class BaseAgent {
       }
     }
 
+    const remainingAfterXml = cleanResponse.replace(xmlRegex, "").replace(/```[\s\S]*?```/g, "");
+    const unclosedToolCallMatch = remainingAfterXml.match(/<([a-zA-Z0-9_]+_)?tool_call>([\s\S]*)$/);
+    if (unclosedToolCallMatch) {
+      const prefix = unclosedToolCallMatch[1] || "";
+      const partialBlock = unclosedToolCallMatch[2] || "";
+      const partialParsed = this.parseXmlToolBlock(partialBlock, prefix);
+      xmlCalls.push({
+        name: partialParsed?.name || "malformed_tool_call",
+        args: {},
+        isXml: true,
+        prefix,
+        parseError: `Error: Malformed XML: unclosed <${prefix}tool_call> tag (missing </${prefix}tool_call>). Your output may have been truncated; keep edits small or split into smaller tool calls.`,
+      });
+    }
+
     if (xmlCalls.length > 0) return xmlCalls;
 
     const jsonBlockMatch = cleanResponse.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
@@ -701,10 +895,12 @@ export abstract class BaseAgent {
     return "\n\n## Available Tools\n" + Prompts.baseAgentTools(toolDescriptions);
   }
 
-  protected async generateWithRetry(prompt: string, retries = 3): Promise<string> {
+  protected async generateWithRetry(prompt: string, retries = 3, signal?: AbortSignal): Promise<string> {
     return sharedGenerateWithRetry(this.client, prompt, {
       retries,
       label: this.name,
+      rootDir: this.rootDir,
+      signal,
     });
   }
 

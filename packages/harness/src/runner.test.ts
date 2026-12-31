@@ -176,7 +176,7 @@ test('records real and null token accounting in MetricsCollector', async () => {
     metrics,
     taskRunner: async (_cwd, task) => {
       if (task.id === 'with-usage') {
-        return { steps: 2, tokensUsed: 350, llmCalls: 4, cacheHits: 1 };
+        return { steps: 2, tokensUsed: 350, llmCalls: 4, cacheHits: 1, unobservedEditAttempts: 2 };
       }
       return { steps: 1 };
     },
@@ -187,5 +187,7 @@ test('records real and null token accounting in MetricsCollector', async () => {
   assert.equal(recorded[0]?.tokensUsed, 350);
   assert.equal(recorded[0]?.llmCalls, 4);
   assert.equal(recorded[0]?.cacheHits, 1);
+  assert.equal(recorded[0]?.unobservedEditAttempts, 2);
   assert.equal(recorded[1]?.tokensUsed, null);
+  assert.equal(recorded[1]?.unobservedEditAttempts, undefined);
 });

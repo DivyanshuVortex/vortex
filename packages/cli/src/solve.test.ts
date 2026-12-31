@@ -5,20 +5,23 @@ import * as path from "node:path";
 import * as vm from "node:vm";
 import * as ts from "typescript";
 
-function loadSolve(file: "solve" | "solve-issue") {
+function loadSolve(file: "solve" | "solve-issue", overrides?: { isGitRepo?: boolean; gitRoot?: string; runResult?: any; throwOnRun?: Error; tavily?: boolean }) {
   const errors: string[] = [];
-  const runs: any[] = [];
+  const logs: string[] = [];
+  const runs: Array<{ input: any; options: any }> = [];
   const indexerRoots: string[] = [];
   const retrievalCalls: Array<[string, number]> = [];
   const journals: object[] = [];
   const writeJournals: Array<object | undefined> = [];
   const historyTools: Array<{ journal: object; name: string }> = [];
+  const gitCalls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+  const solveCalls: Array<{ prompt: string; options: any }> = [];
   let ragSearch: ((query: string, config: { topK: number }) => Promise<unknown>) | undefined;
   let initialized = 0;
   let discoveries = 0;
   let prompts = 0;
-  const fakeProcess = { stdin: { isTTY: false }, stdout: {}, cwd: () => "/repository", exitCode: undefined as number | undefined };
-  const spinner = { text: "", start: () => spinner, stop() {}, stopAndPersist() {}, fail() {} };
+  const fakeProcess = { stdin: { isTTY: false }, stdout: {}, env: overrides?.tavily ? { TAVILY_API_KEY: "fixture" } : {}, cwd: () => "/repository/subdir", exitCode: undefined as number | undefined };
+  const spinner = { text: "", start: () => spinner, stop() {}, stopAndPersist() {}, fail() {}, succeed() {} };
   const color: any = new Proxy((value: string) => value, { get: () => color });
   class Tool {
     constructor(...args: any[]) {}
@@ -26,6 +29,7 @@ function loadSolve(file: "solve" | "solve-issue") {
   const engine = {
     Indexer: class {
       constructor(root: string) { indexerRoots.push(root); }
+      async syncWorkspaceFiles() { return ""; }
       async hybridSearch(query: string, limit: number) {
         retrievalCalls.push([query, limit]);
         return [];
@@ -34,15 +38,34 @@ function loadSolve(file: "solve" | "solve-issue") {
     AutonomousAgent: class {
       registerTools() {}
       async run(input: unknown, options: unknown) {
-        runs.push(options);
-        return {};
+        runs.push({ input, options });
+        if (overrides?.throwOnRun) throw overrides.throwOnRun;
+        return overrides?.runResult ?? {
+          agentName: "Vortex",
+          findings: [],
+          summary: "FINAL_ANSWER: done",
+          runOutcome: {
+            status: "COMPLETE",
+            reason: "Completed.",
+            iterations: 2,
+            state: {
+              evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "HIGH" },
+              plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+              execution: { filesModified: ["src/a.ts"], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+              verification: { contractItems: [], passed: [], failed: [] },
+              verdict: "COMPLETE",
+            },
+          },
+        };
       }
     },
     IntelligenceAgent: class {
-      async extractWebSearchQueries() { return []; }
-      async generateExecutionPlan() { return JSON.stringify({ summary: "Update code", steps: [] }); }
+      async extractWebSearchQueries() { return ["public API"]; }
+      async generateExecutionPlan() { return JSON.stringify({ summary: "Update code", filesToRead: ["src/a.ts"], steps: [] }); }
     },
-    FileReadTool: Tool,
+    FileReadTool: class {
+      async executeStructured() { return { status: "error", output: "Fixture file unavailable" }; }
+    },
     FileWriteTool: class {
       constructor(_root: string, _store: unknown, _embedder: unknown, _index: unknown, _approval: unknown, journal?: object) {
         writeJournals.push(journal);
@@ -64,10 +87,12 @@ function loadSolve(file: "solve" | "solve-issue") {
     RagSearchTool: class {
       constructor(retriever: { search: typeof ragSearch }) { ragSearch = retriever.search; }
     },
-    WebSearchTool: Tool,
+    WebSearchTool: class {
+      async executeStructured() { return { status: "error", output: "Fixture web failure" }; }
+    },
     formatLLMUsage: () => "",
     discoverRepoConventions: (root: string) => {
-      assert.equal(root, "/repository");
+      assert.equal(root, "/repository/subdir");
       discoveries++;
       return { verificationPlan: [{ name: "build", command: "pnpm run build" }, { name: "test", command: "pnpm run test" }] };
     },
@@ -76,16 +101,40 @@ function loadSolve(file: "solve" | "solve-issue") {
     ora: () => spinner,
     chalk: color,
     "node:readline/promises": { createInterface: () => { prompts++; throw new Error("Unexpected interactive prompt"); } },
-    child_process: { execSync: () => "" },
-    fs: {},
+    child_process: {
+      execSync: (cmd: string, opts?: { cwd?: string }) => {
+        gitCalls.push({ cmd, args: [], cwd: opts?.cwd });
+        return "";
+      },
+      execFileSync: (cmd: string, args: string[], opts?: { cwd?: string }) => {
+        gitCalls.push({ cmd, args, cwd: opts?.cwd });
+        return "";
+      },
+    },
+    fs: {
+      existsSync: () => false,
+    },
     path,
     "@vortex/engine": engine,
     "@vortex/db": { openDatabase: async () => { initialized++; } },
-    "@vortex/git": { isGitRepo: () => false },
+    "@vortex/git": {
+      isGitRepo: () => overrides?.isGitRepo ?? false,
+      getGitRoot: () => overrides?.gitRoot ?? "/repository",
+      getGithubRepoInfo: () => ({ owner: "acme", repo: "vortex" }),
+    },
     "@vortex/retrieval": { VectorStore: Tool, LocalEmbedder: Tool, BM25Index: Tool },
     "../utils/gitignore": {},
-    "@vortex/github": {},
-    "./solve": {},
+    "@vortex/github": {
+      createGithubClient: () => ({
+        fetchIssue: async () => ({ title: "Fix bug", body: "Broken" }),
+        fetchIssueComments: async () => [],
+      }),
+    },
+    "./solve": {
+      solveCommand: async (prompt: string, options: any) => {
+        solveCalls.push({ prompt, options });
+      },
+    },
   };
   const exports: any = {};
   const source = fs.readFileSync(path.join(__dirname, "commands", `${file}.ts`), "utf8");
@@ -97,10 +146,14 @@ function loadSolve(file: "solve" | "solve-issue") {
       return dependencies[name];
     },
     process: fakeProcess,
-    console: { log() {}, warn() {}, error: (message: string) => errors.push(message) },
+    console: {
+      log: (...args: unknown[]) => logs.push(args.map(String).join(" ")),
+      warn() {},
+      error: (message: string) => errors.push(message),
+    },
   });
   return {
-    exports, fakeProcess, errors, runs, indexerRoots, retrievalCalls, journals, writeJournals, historyTools,
+    exports, fakeProcess, errors, logs, runs, indexerRoots, retrievalCalls, journals, writeJournals, historyTools, gitCalls, solveCalls,
     searchThroughTool: (query: string) => {
       assert.ok(ragSearch);
       return ragSearch(query, { topK: 20 });
@@ -126,7 +179,7 @@ test("auto-approve skips the plan prompt and verification only runs when explici
     await harness.exports.solveCommand("Update code", { autoApprove: true, verify, contextChunks: [{ file: "index.ts", content: "code", symbolPath: "main", kind: "function" }] });
     assert.deepEqual(harness.errors, []);
     assert.equal(harness.runs.length, 1);
-    assert.equal(harness.runs[0].verifyCommand, verify === true ? "pnpm run build && pnpm run test" : typeof verify === "string" ? verify : undefined);
+    assert.equal(harness.runs[0]!.options.verifyCommand, verify === true ? "pnpm run build && pnpm run test" : typeof verify === "string" ? verify : undefined);
     assert.deepEqual(harness.counts(), { initialized: 1, discoveries: verify === true ? 1 : 0, prompts: 0 });
   }
 });
@@ -136,8 +189,54 @@ test("solve shares its repository index between initial retrieval and rag_search
   await harness.exports.solveCommand("Find the entry point", { autoApprove: true });
   assert.deepEqual(harness.errors, []);
   await harness.searchThroughTool("Find the helper");
-  assert.deepEqual(harness.indexerRoots, ["/repository"]);
+  assert.deepEqual(harness.indexerRoots, ["/repository/subdir"]);
   assert.deepEqual(harness.retrievalCalls, [["Find the entry point", 15], ["Find the helper", 20]]);
+});
+
+test("solve reports structured outcome, forwards maxSteps, scopes git diff, and sets nonzero exit on incomplete or error", async () => {
+  const complete = loadSolve("solve", { isGitRepo: true, gitRoot: "/repository" });
+  await complete.exports.solveCommand("Fix bug", { autoApprove: true, maxSteps: 12 });
+  assert.equal(complete.fakeProcess.exitCode, undefined);
+  assert.equal(complete.runs[0]!.options.maxSteps, 12);
+  assert.equal(complete.runs[0]!.options.initialState.evidence.filesRead.length, 0);
+  assert.equal(complete.gitCalls[0]?.cwd, "/repository");
+  assert.ok(complete.logs.some(line => line.includes("Task complete") && line.includes("2 iterations") && line.includes("1 files modified")));
+
+  const incomplete = loadSolve("solve", {
+    isGitRepo: true,
+    gitRoot: "/repository",
+    runResult: {
+      agentName: "Vortex",
+      findings: [],
+      summary: "Timed out",
+      runOutcome: {
+        status: "INCOMPLETE",
+        reason: "Required verification failed.",
+        iterations: 3,
+        state: {
+          evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "MEDIUM" },
+          plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+          execution: { filesModified: [], commandsRun: [], lastError: "failed", consecutiveFailures: 1 },
+          verification: { contractItems: [], passed: [], failed: ["pnpm test"] },
+          verdict: "INCOMPLETE",
+        },
+      },
+    },
+  });
+  await incomplete.exports.solveCommand("Fix bug", { autoApprove: true });
+  assert.equal(incomplete.fakeProcess.exitCode, 1);
+  assert.ok(incomplete.logs.some(line => line.includes("Task incomplete") && line.includes("Required verification failed.")));
+
+  const thrown = loadSolve("solve", { throwOnRun: new Error("Provider failed") });
+  await thrown.exports.solveCommand("Fix bug", { autoApprove: true });
+  assert.equal(thrown.fakeProcess.exitCode, 1);
+});
+
+test("solve-issue resolves repository root for retrieval", async () => {
+  const harness = loadSolve("solve-issue", { isGitRepo: true, gitRoot: "/repository" });
+  await harness.exports.solveIssueCommand({ id: 7, autoApprove: true });
+  assert.deepEqual(harness.indexerRoots, ["/repository"]);
+  assert.equal(harness.solveCalls.length, 1);
 });
 
 test("solve shares each run's journal only with that run's file and history tools", async () => {
@@ -154,4 +253,12 @@ test("solve shares each run's journal only with that run's file and history tool
   }
   assert.deepEqual(harness.historyTools.map(tool => tool.name),
     ["undo_last_edit", "rollback_edits", "undo_last_edit", "rollback_edits"]);
+});
+
+test("solve keeps web search errors out of agent evidence", async () => {
+  const harness = loadSolve("solve", { tavily: true });
+  await harness.exports.solveCommand("Find public API documentation", { autoApprove: true });
+  assert.deepEqual(harness.errors, []);
+  assert.ok(harness.runs.length > 0);
+  assert.equal(harness.runs[0]!.input.contextChunks.length, 0);
 });

@@ -4,7 +4,7 @@ import * as path from "path";
 import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
 import type { VectorStore, LocalEmbedder, BM25Index } from "@vortex/retrieval";
 import type { EditJournal } from "./edit-journal";
-import { invalidateWorkspaceIndex, syncWorkspaceFile } from "./file-index-sync";
+import { invalidateWorkspaceIndex, syncWorkspaceFile, type WorkspaceFileSync } from "./file-index-sync";
 
 /**
  * FileEditTool — Modifies an existing file by replacing a specific block of text.
@@ -16,7 +16,7 @@ export class FileEditTool implements AgentTool {
   name = "replace_in_file";
   readonly effect = "mutate" as const;
   description =
-    'Replace a specific block of text in a file. Args: {"path": "relative file path", "target": "exact string to replace", "replacement": "new string to insert"}. The target MUST exactly match the file contents, including indentation.';
+    'Replace a short, unique block of text in an existing file. Args: {"path": "relative file path", "target": "exact string to replace", "replacement": "new string to insert"}. The target MUST exactly match the file contents, including indentation. Keep target small (5-30 lines) and use write_file when rewriting most of a file.';
 
   private cwd: string;
 
@@ -28,7 +28,7 @@ export class FileEditTool implements AgentTool {
   private bm25Index?: BM25Index;
   private approvalCallback?: ApprovalCallback;
 
-  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback, private readonly journal?: EditJournal) {
+  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback, private readonly journal?: EditJournal, private readonly syncFiles?: WorkspaceFileSync) {
     this.cwd = cwd || process.cwd();
     this.vectorStore = vectorStore;
     this.embedder = embedder;
@@ -101,11 +101,13 @@ export class FileEditTool implements AgentTool {
       const newContent = originalContent.replace(target, replacement);
       
       if (signal?.aborted) return { status: "error", output: "Error: File operation aborted." };
-      invalidateWorkspaceIndex(this.cwd);
+      const previousGeneration = invalidateWorkspaceIndex(this.cwd, this.syncFiles ? absolutePath : undefined);
       if (this.journal) this.journal.writeFile(absolutePath, newContent);
       else fs.writeFileSync(absolutePath, newContent, "utf8");
 
-      const ragMessage = await syncWorkspaceFile(absolutePath, this.vectorStore, this.embedder, this.bm25Index);
+      const ragMessage = this.syncFiles
+        ? await this.syncFiles([absolutePath], previousGeneration)
+        : await syncWorkspaceFile(absolutePath, this.vectorStore, this.embedder, this.bm25Index);
       return { status: "ok", output: `Success: Replaced target block in ${filePath} successfully.${ragMessage}` };
     } catch (err: any) {
       return { status: "error", output: `Error editing file: ${err.message}` };

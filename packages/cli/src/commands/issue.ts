@@ -42,7 +42,7 @@ export async function issueCommand(options: any) {
     const relevantContext = await indexer.hybridSearch(issue.title, 5);
 
     spinner.text = "Analyzing issue and relevant codebase context with Vortex Intelligence...";
-    const agent = new IntelligenceAgent();
+    const agent = new IntelligenceAgent(undefined, indexer.workspaceRoot);
     
     const analysis = await agent.generateIssueAnalysis(
       issue.title, 

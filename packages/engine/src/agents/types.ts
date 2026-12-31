@@ -23,6 +23,17 @@ export interface AgentContextChunk {
   symbolPath: string;
   content: string;
   kind: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export type AgentRunStatus = "COMPLETE" | "INCOMPLETE";
+
+export interface AgentRunOutcome {
+  status: AgentRunStatus;
+  reason: string;
+  iterations: number;
+  state: AgentState;
 }
 
 /**
@@ -32,6 +43,7 @@ export interface AgentOutput {
   agentName: string;
   findings: any[];
   summary: string;
+  runOutcome?: AgentRunOutcome;
 }
 
 // ─────────────────────────────────────────────
@@ -102,6 +114,7 @@ export const ArchitectureFindingSchema = z.object({
   title: z.string().describe("Short title of the architecture finding"),
   severity: ArchitectureSeverity,
   description: z.string().describe("Detailed explanation of the architectural concern"),
+  file: z.string().optional().describe("Repository-relative evidence file, when available"),
   affectedPattern: z.string().describe("Which existing pattern or convention is affected"),
   recommendation: z.string().describe("How to align with the existing architecture"),
 });

@@ -9,6 +9,7 @@ export interface ProcessRequest {
   maxOutputBytes?: number;
   signal?: AbortSignal;
   allowedEnvKeys?: string[];
+  excludeEnvKeys?: string[];
   shell?: boolean;
 }
 
@@ -40,8 +41,10 @@ export function runProcess(request: ProcessRequest): Promise<ProcessResult> {
   };
   if (request.signal?.aborted) return Promise.resolve({ ...result, cancelled: true });
   const allowed = new Set(request.allowedEnvKeys ?? []);
+  const excluded = new Set(request.excludeEnvKeys ?? []);
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    allowed.has(key) || !(sensitiveEnvKeys.has(key.toUpperCase()) || /(?:API_KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)/i.test(key)),
+    !excluded.has(key) &&
+    (allowed.has(key) || !(sensitiveEnvKeys.has(key.toUpperCase()) || /(?:API_KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)/i.test(key))),
   ));
   return new Promise((resolve, reject) => {
     const child = spawn(request.executable, request.args, {

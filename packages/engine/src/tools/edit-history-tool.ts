@@ -1,7 +1,7 @@
 import { relative } from "node:path";
 import type { BM25Index, LocalEmbedder, VectorStore } from "@vortex/retrieval";
 import type { EditJournal } from "./edit-journal";
-import { syncWorkspaceFile } from "./file-index-sync";
+import { syncWorkspaceFile, type WorkspaceFileSync } from "./file-index-sync";
 import type { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
 
 export class EditHistoryTool implements AgentTool {
@@ -15,6 +15,7 @@ export class EditHistoryTool implements AgentTool {
     private readonly vectorStore?: VectorStore,
     private readonly embedder?: LocalEmbedder,
     private readonly bm25Index?: BM25Index,
+    private readonly syncFiles?: WorkspaceFileSync,
   ) {
     this.description = name === "undo_last_edit"
       ? "Undo the last write_file or replace_in_file change from this run. Takes no arguments."
@@ -30,18 +31,21 @@ export class EditHistoryTool implements AgentTool {
   }
 
   async executeStructured(_args: Record<string, string>, signal?: AbortSignal): Promise<ToolExecutionResult> {
-    const { restored, error } = await this.journal.undo(
+    const { restored, error, previousGeneration } = await this.journal.undo(
       this.name === "rollback_edits",
       files => this.approval?.(this.name, files.join(", ")) ?? Promise.resolve(true),
       signal,
+      this.syncFiles !== undefined,
     );
 
     const output: string[] = [];
+    const sync = this.syncFiles && restored.length > 0 ? await this.syncFiles(restored, previousGeneration) : "";
     for (const file of new Set(restored)) {
-      const sync = await syncWorkspaceFile(file, this.vectorStore, this.embedder, this.bm25Index);
-      output.push(`Undid edits to ${relative(this.workspaceRoot, file)}.${sync}`);
+      const legacySync = this.syncFiles ? "" : await syncWorkspaceFile(file, this.vectorStore, this.embedder, this.bm25Index);
+      output.push(`Undid edits to ${relative(this.workspaceRoot, file)}.${legacySync}`);
     }
-    if (restored.length > 0 && this.vectorStore) {
+    if (sync) output.push(sync.trim());
+    if (!this.syncFiles && restored.length > 0 && this.vectorStore) {
       try {
         await this.vectorStore.rebuildDependencyEdges();
       } catch (error) {

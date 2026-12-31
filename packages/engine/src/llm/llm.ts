@@ -1,11 +1,15 @@
 import { GoogleGenAI } from "@google/genai";
 import { Groq } from "groq-sdk";
 import OpenAI from "openai";
+import { setTimeout as delay } from "node:timers/promises";
+import { abortable } from "../abortable";
 import { LLMCacheManager } from "./cache";
 import { recordLLMCall, recordLLMCacheHit } from "./llm-usage";
 
 export interface GenerateOptions {
   retries?: number;
+  rootDir?: string;
+  signal?: AbortSignal;
   /** Label for log messages (e.g., agent name) */
   label?: string;
   cache?: {
@@ -107,6 +111,9 @@ export async function generateWithRetry(
   prompt: string,
   options?: GenerateOptions
 ): Promise<string> {
+  const signal = options?.signal;
+  const root = options?.rootDir ?? process.cwd();
+  signal?.throwIfAborted();
   const maxRetriesPerModel = options?.retries ?? 3;
   const label = options?.label ?? "API";
   const useCache = options?.cache?.enabled && process.env.VORTEX_DISABLE_CACHE !== "true";
@@ -116,7 +123,7 @@ export async function generateWithRetry(
     ? priorityString.split(",").map((s) => s.trim()).filter(Boolean)
     : [...DEFAULT_MODEL_PRIORITY];
 
-  const workingModel = await LLMCacheManager.getWorkingModel();
+  const workingModel = await LLMCacheManager.getWorkingModel(root);
   if (workingModel && models.includes(workingModel)) {
     models.splice(models.indexOf(workingModel), 1);
     models.unshift(workingModel);
@@ -125,6 +132,7 @@ export async function generateWithRetry(
   let lastError: any;
 
   for (const model of models) {
+    signal?.throwIfAborted();
     const isGemini = model.toLowerCase().startsWith("gemini");
     const isOpenRouter = model.includes("/");
     const provider = isGemini ? "gemini" : isOpenRouter ? "openrouter" : "groq";
@@ -143,7 +151,7 @@ export async function generateWithRetry(
         commitHash: options?.cache?.commitHash,
         retrievalContextHash: options?.cache?.retrievalContextHash,
       });
-      const cachedResponse = await LLMCacheManager.getCache(cacheInfo.key);
+      const cachedResponse = await abortable(signal, () => LLMCacheManager.getCache(cacheInfo!.key, root));
       if (cachedResponse) {
         recordLLMCacheHit();
         return cachedResponse;
@@ -156,30 +164,23 @@ export async function generateWithRetry(
     let outputTokens = 0;
 
     for (let i = 0; i < maxRetriesPerModel; i++) {
+      signal?.throwIfAborted();
       const controller = new AbortController();
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      const timeoutId = setTimeout(() => controller.abort(new Error("API Request Timeout")), REQUEST_TIMEOUT_MS);
 
       try {
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(() => {
-            const timeoutErr = new Error("API Request Timeout");
-            controller.abort(timeoutErr);
-            reject(timeoutErr);
-          }, REQUEST_TIMEOUT_MS);
-        });
-
         if (isGemini) {
           const keyToUse = geminiKeys.length > 0 ? geminiKeys[i % geminiKeys.length] : undefined;
           const currentClient = (i > 0 && keyToUse) || !client ? new GoogleGenAI({ apiKey: keyToUse }) : client;
 
-          const response: any = await Promise.race([
+          const response: any = await abortable(requestSignal, () =>
             currentClient.models.generateContent({
               model,
               contents: prompt,
-              config: { abortSignal: controller.signal },
-            }),
-            timeoutPromise,
-          ]);
+              config: { abortSignal: requestSignal },
+            })
+          );
           responseText = response.text || "";
           inputTokens = response.usageMetadata?.promptTokenCount ?? 0;
           outputTokens = response.usageMetadata?.candidatesTokenCount ?? 0;
@@ -191,17 +192,16 @@ export async function generateWithRetry(
             throw new Error(`OPENROUTER_API_KEY not set for model ${model}`);
           }
           const openRouterClient = getOpenRouterClient(keyToUse);
-          const response: any = await Promise.race([
+          const response: any = await abortable(requestSignal, () =>
             openRouterClient.chat.completions.create(
               {
                 model,
                 max_tokens: 4096,
                 messages: [{ role: "user", content: prompt }],
               },
-              { signal: controller.signal }
-            ),
-            timeoutPromise,
-          ]);
+              { signal: requestSignal }
+            )
+          );
           responseText = response.choices[0]?.message?.content || "";
           inputTokens = response.usage?.prompt_tokens ?? 0;
           outputTokens = response.usage?.completion_tokens ?? 0;
@@ -213,17 +213,16 @@ export async function generateWithRetry(
             throw new Error(`GROQ_API_KEY not set for model ${model}`);
           }
           const groqClient = getGroqClient(keyToUse);
-          const response: any = await Promise.race([
+          const response: any = await abortable(requestSignal, () =>
             groqClient.chat.completions.create(
               {
                 model,
                 max_tokens: 6000,
                 messages: [{ role: "user", content: prompt }],
               },
-              { signal: controller.signal }
-            ),
-            timeoutPromise,
-          ]);
+              { signal: requestSignal }
+            )
+          );
           responseText = response.choices[0]?.message?.content || "";
           inputTokens = response.usage?.prompt_tokens ?? 0;
           outputTokens = response.usage?.completion_tokens ?? 0;
@@ -236,35 +235,41 @@ export async function generateWithRetry(
         modelSuccess = true;
         break;
       } catch (err: any) {
+        signal?.throwIfAborted();
         lastError = err;
         if (err?.status === 503 || err?.status === 429) {
-          const delay = Math.pow(2, i) * 2000;
-          if (process.env.DEBUG) console.warn(`\n[${label}] API Busy (${model}). Retrying in ${delay / 1000}s...`);
-          await new Promise((res) => setTimeout(res, delay));
+          if (i + 1 === maxRetriesPerModel) break;
+          const backoffMs = Math.pow(2, i) * 2000;
+          if (process.env.DEBUG) console.warn(`\n[${label}] API Busy (${model}). Retrying in ${backoffMs / 1000}s...`);
+          await delay(backoffMs, undefined, { signal }).catch(error => {
+            signal?.throwIfAborted();
+            throw error;
+          });
         } else {
           if (process.env.DEBUG) console.warn(`\n[${label}] Model ${model} failed/unavailable. Shifting to next...`);
           break;
         }
       } finally {
-        if (timeoutId !== undefined) {
-          clearTimeout(timeoutId);
-        }
+        clearTimeout(timeoutId);
       }
     }
 
+    signal?.throwIfAborted();
     if (modelSuccess) {
       recordLLMCall(inputTokens, outputTokens);
-      await LLMCacheManager.setWorkingModel(model);
+      await LLMCacheManager.setWorkingModel(model, root);
       if (useCache && cacheInfo) {
-        await LLMCacheManager.setCache({
-          key: cacheInfo.key,
+        const { key, promptHash, contextHash } = cacheInfo;
+        await abortable(signal, () => LLMCacheManager.setCache({
+          key,
           model,
           response: responseText,
-          promptHash: cacheInfo.promptHash,
-          contextHash: cacheInfo.contextHash,
+          promptHash,
+          contextHash,
           commitHash: options?.cache?.commitHash,
-        });
+        }, root));
       }
+      signal?.throwIfAborted();
       return responseText;
     }
 

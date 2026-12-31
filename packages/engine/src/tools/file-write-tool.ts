@@ -4,7 +4,7 @@ import * as path from "path";
 import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
 import type { VectorStore, LocalEmbedder, BM25Index } from "@vortex/retrieval";
 import type { EditJournal } from "./edit-journal";
-import { invalidateWorkspaceIndex, syncWorkspaceFile } from "./file-index-sync";
+import { invalidateWorkspaceIndex, syncWorkspaceFile, type WorkspaceFileSync } from "./file-index-sync";
 
 /**
  * FileWriteTool — Writes a file to the local codebase.
@@ -28,7 +28,7 @@ export class FileWriteTool implements AgentTool {
   private bm25Index?: BM25Index;
   private approvalCallback?: ApprovalCallback;
 
-  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback, private readonly journal?: EditJournal) {
+  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback, private readonly journal?: EditJournal, private readonly syncFiles?: WorkspaceFileSync) {
     this.cwd = cwd || process.cwd();
     this.vectorStore = vectorStore;
     this.embedder = embedder;
@@ -85,11 +85,13 @@ export class FileWriteTool implements AgentTool {
         fs.mkdirSync(dir, { recursive: true });
       }
 
-      invalidateWorkspaceIndex(this.cwd);
+      const previousGeneration = invalidateWorkspaceIndex(this.cwd, this.syncFiles ? absolutePath : undefined);
       if (this.journal) this.journal.writeFile(absolutePath, content);
       else fs.writeFileSync(absolutePath, content, "utf8");
 
-      const ragMessage = await syncWorkspaceFile(absolutePath, this.vectorStore, this.embedder, this.bm25Index);
+      const ragMessage = this.syncFiles
+        ? await this.syncFiles([absolutePath], previousGeneration)
+        : await syncWorkspaceFile(absolutePath, this.vectorStore, this.embedder, this.bm25Index);
       return { status: "ok", output: `Success: Wrote to ${filePath} successfully.${ragMessage}` };
     } catch (err: any) {
       return { status: "error", output: `Error writing file: ${err.message}` };

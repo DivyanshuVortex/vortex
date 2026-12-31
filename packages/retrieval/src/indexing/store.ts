@@ -343,6 +343,13 @@ export class VectorStore {
     return results;
   }
 
+  public getFileChunkEmbeddings(file: string) {
+    return this.db.chunk.findMany({
+      where: { file },
+      select: { id: true, hash: true, embedding: true },
+    });
+  }
+
   public async getIdsByFile(file: string): Promise<string[]> {
     const chunks = await this.db.chunk.findMany({
       where: { file },

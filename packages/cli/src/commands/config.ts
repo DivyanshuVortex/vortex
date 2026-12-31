@@ -30,8 +30,10 @@ export async function configSet(provider: string, value: string) {
     envKey = "GROQ_API_KEY";
   } else if (providerUpper === "OPENROUTER") {
     envKey = "OPENROUTER_API_KEY";
+  } else if (providerUpper === "TAVILY") {
+    envKey = "TAVILY_API_KEY";
   } else {
-    console.log(chalk.red(`Invalid option: ${chalk.bold(provider)}. Supported options are 'gemini', 'groq', and 'openrouter'.`));
+    console.log(chalk.red(`Invalid option: ${chalk.bold(provider)}. Supported options are 'gemini', 'groq', 'openrouter', and 'tavily'.`));
     console.log(chalk.gray(`Usage: vortex config set openrouter <your-key>`));
     process.exit(1);
   }

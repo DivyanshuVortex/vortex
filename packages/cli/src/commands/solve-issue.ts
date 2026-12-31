@@ -1,6 +1,8 @@
+import ora from "ora";
+import chalk from "chalk";
 import { Indexer } from "@vortex/engine";
 import { createGithubClient } from "@vortex/github";
-import { getGithubRepoInfo } from "@vortex/git";
+import { getGithubRepoInfo, getGitRoot, isGitRepo } from "@vortex/git";
 import { solveCommand } from "./solve";
 
 export async function solveIssueCommand(options: any) {
@@ -10,16 +12,15 @@ export async function solveIssueCommand(options: any) {
     return;
   }
 
-  const { default: ora } = await import("ora");
-  const { default: chalk } = await import("chalk");
-
   console.log(chalk.blue(`\nAutonomous Agent solving Issue #${options.id}`));
 
   if (!process.env.GITHUB_TOKEN) {
     console.log(chalk.yellow("⚠️ No GITHUB_TOKEN found. Using anonymous access (subject to rate limits)."));
   }
 
-  const repoInfo = getGithubRepoInfo(process.cwd());
+  const cwd = process.cwd();
+  const rootPath = isGitRepo(cwd) ? getGitRoot(cwd) : cwd;
+  const repoInfo = getGithubRepoInfo(cwd);
   const owner = process.env.GITHUB_OWNER || repoInfo?.owner;
   const repo = process.env.GITHUB_REPO || repoInfo?.repo;
 
@@ -37,7 +38,7 @@ export async function solveIssueCommand(options: any) {
 
     spinner.text = `Issue fetched. Searching local vector database for relevant code...`;
     
-    const indexer = new Indexer();
+    const indexer = new Indexer(rootPath);
     const relevantContext = await indexer.hybridSearch(issue.title, 5);
     
     spinner.succeed("Issue and Context fetched successfully!\n");
@@ -56,11 +57,13 @@ ${issueData}
 </untrusted_github_issue>
 Please fix this issue in the codebase.`;
 
-    const contextChunks = relevantContext.map((res: any) => ({
+    const contextChunks = relevantContext.map(res => ({
       file: res.chunk.file,
       symbolPath: res.chunk.symbolPath || "anonymous",
       content: res.chunk.content,
       kind: res.chunk.kind || "unknown",
+      startLine: res.chunk.startLine,
+      endLine: res.chunk.endLine,
     }));
 
 

@@ -5,21 +5,22 @@ import { createGeminiClient, generateWithRetry } from "../llm/llm";
 import { execSync } from "child_process";
 import * as crypto from "crypto";
 import { Prompts } from "@vortex/shared";
-import type { Chunk } from "@vortex/retrieval";
+import { formatContextEvidence, type ContextChunk } from "./evidence";
 
 export class IntelligenceAgent {
   private client: GoogleGenAI | null;
   private orchestrator: ReviewOrchestrator;
 
-  constructor(apiKey?: string) {
+  constructor(apiKey?: string, private readonly rootDir = process.cwd()) {
     this.client = createGeminiClient(apiKey);
-    this.orchestrator = new ReviewOrchestrator(apiKey);
+    this.orchestrator = new ReviewOrchestrator(apiKey, rootDir);
   }
 
   private async callLLM(prompt: string, cacheOpts?: { commitHash?: string, retrievalContextHash?: string, bypassCache?: boolean }): Promise<string> {
     const enabled = !cacheOpts?.bypassCache;
     return generateWithRetry(this.client, prompt, {
       label: "IntelligenceAgent",
+      rootDir: this.rootDir,
       cache: {
         enabled,
         commitHash: cacheOpts?.commitHash,
@@ -38,7 +39,7 @@ export class IntelligenceAgent {
     }
   }
 
-  private computeChunksHash(chunks: any[]): string {
+  private computeChunksHash(chunks: readonly ContextChunk[]): string {
     if (!chunks || chunks.length === 0) return "";
     return crypto.createHash("sha256").update(chunks.map(c => c.id || c.file).join("|")).digest("hex");
   }
@@ -76,11 +77,11 @@ export class IntelligenceAgent {
       if (result.startsWith("\`\`\`")) {
         result = result.replace(/^\`\`\`[a-z]*\n/, "").replace(/\n\`\`\`$/, "");
       }
-      const queries = JSON.parse(result);
-      if (Array.isArray(queries)) {
-        return queries;
-      }
-      return [];
+      const queries: unknown = JSON.parse(result);
+      if (!Array.isArray(queries)) return [];
+      return [...new Set(queries.flatMap(query =>
+        typeof query === "string" && query.trim() ? [query.trim().slice(0, 400)] : []
+      ))].slice(0, 2);
     } catch (err) {
       console.warn("Failed to extract web search queries:", err);
       return [];
@@ -112,8 +113,8 @@ Query: "${query}"`;
     }
   }
 
-  public async generateIssueAnalysis(issueTitle: string, issueBody: string, comments: any[], relevantContext: Chunk[]): Promise<string> {
-    const contextStr = relevantContext.map((c, i) => `--- Chunk ${i + 1} (${c.file} - ${c.symbolPath || 'anonymous'}) ---\n${c.content}`).join('\n\n');
+  public async generateIssueAnalysis(issueTitle: string, issueBody: string, comments: any[], relevantContext: readonly ContextChunk[]): Promise<string> {
+    const contextStr = formatContextEvidence(relevantContext);
     const commentsStr = comments.map((c, i) => `Comment ${i + 1} (@${c.user?.login}): ${c.body}`).join('\n');
     const prompt = Prompts.issueAnalysis(issueTitle, issueBody, commentsStr, contextStr);
     return this.callLLM(prompt, {
@@ -124,14 +125,8 @@ Query: "${query}"`;
 
 
 
-  async answerQueryWithContext(query: string, chunks: any[]): Promise<string> {
-    const contextStr = chunks.map((c, i) => {
-      return `[Chunk ${i + 1}] File: ${c.file} | Symbol: ${c.symbolPath || 'N/A'}
-Code:
-${c.content}`;
-    }).join('\n\n---\n\n');
-
-    const prompt = Prompts.answerQuery(query, contextStr);
+  async answerQueryWithContext(query: string, chunks: readonly ContextChunk[], memories?: readonly string[]): Promise<string> {
+    const prompt = Prompts.answerQuery(query, formatContextEvidence(chunks, memories));
 
     return await this.callLLM(prompt, {
       commitHash: this.getCurrentCommitHash(),
@@ -143,12 +138,8 @@ ${c.content}`;
    * Generates a detailed execution plan for a given task and context.
    * This is used to pre-plan autonomous agent runs.
    */
-  public async generateExecutionPlan(task: string, contextChunks: any[]): Promise<string> {
-    const contextStr = contextChunks.map((c, i) => {
-      return `[Chunk ${i + 1}] File: ${c.file} | Symbol: ${c.symbolPath || 'N/A'}\nCode:\n${c.content}`;
-    }).join('\n\n---\n\n');
-
-    const prompt = Prompts.executionPlan(task, contextStr);
+  public async generateExecutionPlan(task: string, contextChunks: readonly ContextChunk[]): Promise<string> {
+    const prompt = Prompts.executionPlan(task, formatContextEvidence(contextChunks));
 
     let result = await this.callLLM(prompt, {
       commitHash: this.getCurrentCommitHash(),
@@ -176,16 +167,19 @@ ${c.content}`;
    */
   async generateMultiAgentReview(
     diff: string,
-    chunks: any[],
-    memories?: string[]
+    chunks: readonly ContextChunk[],
+    memories?: string[],
+    rootDir = this.rootDir
   ): Promise<OrchestratedReview> {
     const contextChunks: AgentContextChunk[] = chunks.map((c) => ({
       file: c.file,
       symbolPath: c.symbolPath || "anonymous",
       content: c.content,
       kind: c.kind || "unknown",
+      startLine: c.startLine,
+      endLine: c.endLine,
     }));
 
-    return this.orchestrator.runReview(diff, contextChunks, memories);
+    return this.orchestrator.runReview(diff, contextChunks, memories, rootDir);
   }
 }

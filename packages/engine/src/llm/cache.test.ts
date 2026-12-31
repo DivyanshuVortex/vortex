@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "@vortex/db";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import { LLMCacheManager } from "./cache";
@@ -34,9 +38,9 @@ test("sessionCache enforces max 256 entries LRU eviction and 15m TTL", async () 
   assert.equal(await LLMCacheManager.getCache("k-4"), "val-4");
   assert.equal(await LLMCacheManager.getCache("k-259"), "val-259");
 
-  cacheAny.sessionCache.set("expired-key", { value: "stale", expiresAt: Date.now() - 1 });
+  cacheAny.sessionCache.set(cacheAny.sessionKey("expired-key"), { value: "stale", expiresAt: Date.now() - 1 });
   assert.equal(cacheAny.getSessionEntry("expired-key"), null);
-  assert.equal(cacheAny.sessionCache.has("expired-key"), false);
+  assert.equal(cacheAny.sessionCache.has(cacheAny.sessionKey("expired-key")), false);
 });
 
 test("workingModel is stored in memory with TTL without DB writes", async () => {
@@ -44,7 +48,7 @@ test("workingModel is stored in memory with TTL without DB writes", async () => 
   assert.equal(await LLMCacheManager.getWorkingModel(), "llama-3.3-70b-versatile");
 
   const cacheAny = LLMCacheManager as any;
-  cacheAny.workingModel.expiresAt = Date.now() - 1;
+  cacheAny.workingModels.get(cacheAny.projectRoot()).expiresAt = Date.now() - 1;
   assert.equal(await LLMCacheManager.getWorkingModel(), null);
 });
 
@@ -83,4 +87,29 @@ test("resetLLMUsage resets counters while formatLLMUsage formats summary", () =>
     outputTokens: 0,
     totalTokens: 0,
   });
+});
+
+test("cache entries and working models are independent across projects", async t => {
+  const left = mkdtempSync(join(tmpdir(), "vortex-cache-left-"));
+  const right = mkdtempSync(join(tmpdir(), "vortex-cache-right-"));
+  const leftDb = await openDatabase(left);
+  const rightDb = await openDatabase(right);
+  t.after(async () => {
+    await Promise.all([leftDb.$disconnect(), rightDb.$disconnect()]);
+    rmSync(left, { recursive: true, force: true });
+    rmSync(right, { recursive: true, force: true });
+  });
+  await LLMCacheManager.setWorkingModel("left-model", left);
+  assert.equal(await LLMCacheManager.getWorkingModel(right), null);
+  await LLMCacheManager.setWorkingModel("right-model", right);
+  const entry = LLMCacheManager.generateCacheKey({ provider: "test", model: "same", userPrompt: "same" });
+  await LLMCacheManager.setCache({ ...entry, model: "same", response: "left" }, left);
+  await LLMCacheManager.setCache({ ...entry, model: "same", response: "right" }, right);
+  assert.equal(await LLMCacheManager.getCache(entry.key, left), "left");
+  assert.equal(await LLMCacheManager.getCache(entry.key, right), "right");
+  await LLMCacheManager.clearCache(left);
+  assert.equal(await LLMCacheManager.getCache(entry.key, left), null);
+  assert.equal(await LLMCacheManager.getCache(entry.key, right), "right");
+  assert.equal(await LLMCacheManager.getWorkingModel(right), "right-model");
+  assert.equal(await rightDb.lLMCache.count(), 1);
 });
