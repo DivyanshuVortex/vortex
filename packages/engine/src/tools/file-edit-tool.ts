@@ -1,9 +1,10 @@
-import { findProjectRoot } from "@vortex/db";
 import { WorkspaceAccess } from "./workspace-access";
 import * as fs from "fs";
 import * as path from "path";
 import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
-import { VectorStore, LocalEmbedder, chunkFile, BM25Index, classifyFile } from "@vortex/retrieval";
+import type { VectorStore, LocalEmbedder, BM25Index } from "@vortex/retrieval";
+import type { EditJournal } from "./edit-journal";
+import { invalidateWorkspaceIndex, syncWorkspaceFile } from "./file-index-sync";
 
 /**
  * FileEditTool — Modifies an existing file by replacing a specific block of text.
@@ -27,7 +28,7 @@ export class FileEditTool implements AgentTool {
   private bm25Index?: BM25Index;
   private approvalCallback?: ApprovalCallback;
 
-  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback) {
+  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback, private readonly journal?: EditJournal) {
     this.cwd = cwd || process.cwd();
     this.vectorStore = vectorStore;
     this.embedder = embedder;
@@ -99,37 +100,12 @@ export class FileEditTool implements AgentTool {
 
       const newContent = originalContent.replace(target, replacement);
       
-      fs.rmSync(path.join(findProjectRoot(this.cwd), ".vortex-index-generation.json"), { force: true });
-      fs.writeFileSync(absolutePath, newContent, "utf8");
-      
-      let ragMessage = "";
-      // RAG Synchronization: Index the newly written file
-      if (this.vectorStore && this.embedder) {
-        try {
-          const oldIds = await this.vectorStore.getIdsByFile(absolutePath);
-          if (oldIds.length > 0) {
-            await this.vectorStore.deleteByFile(absolutePath);
-            if (this.bm25Index) {
-              this.bm25Index.removeDocuments(oldIds);
-            }
-          }
+      if (signal?.aborted) return { status: "error", output: "Error: File operation aborted." };
+      invalidateWorkspaceIndex(this.cwd);
+      if (this.journal) this.journal.writeFile(absolutePath, newContent);
+      else fs.writeFileSync(absolutePath, newContent, "utf8");
 
-          const classification = classifyFile(absolutePath);
-          const chunks = chunkFile(absolutePath, classification);
-          if (chunks.length > 0) {
-            const embeddings = await this.embedder.embedChunks(chunks);
-            await this.vectorStore.upsert(chunks, embeddings);
-            if (this.bm25Index) {
-              this.bm25Index.addDocuments(chunks);
-
-            }
-            ragMessage = " (Successfully synced to Project Memory/RAG)";
-          }
-        } catch (ragErr: any) {
-          ragMessage = ` (Warning: Failed to sync to RAG: ${ragErr.message})`;
-        }
-      }
-
+      const ragMessage = await syncWorkspaceFile(absolutePath, this.vectorStore, this.embedder, this.bm25Index);
       return { status: "ok", output: `Success: Replaced target block in ${filePath} successfully.${ragMessage}` };
     } catch (err: any) {
       return { status: "error", output: `Error editing file: ${err.message}` };

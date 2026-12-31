@@ -1,6 +1,7 @@
 import { Indexer, IntelligenceAgent } from "@vortex/engine";
 import { createGithubClient } from "@vortex/github";
 import { getGithubRepoInfo } from "@vortex/git";
+import { relative } from "node:path";
 
 export async function issueCommand(options: any) {
   const { default: ora } = await import("ora");
@@ -35,10 +36,10 @@ export async function issueCommand(options: any) {
     const issue = await github.fetchIssue(owner, repo, options.id);
     const comments = await github.fetchIssueComments(owner, repo, options.id);
 
-    spinner.text = `Issue fetched. Searching local vector database for relevant code...`;
+    spinner.text = "Issue fetched. Searching the local code index...";
     
     const indexer = new Indexer();
-    const relevantContext = await indexer.search(issue.title, 5);
+    const relevantContext = await indexer.hybridSearch(issue.title, 5);
 
     spinner.text = "Analyzing issue and relevant codebase context with Vortex Intelligence...";
     const agent = new IntelligenceAgent();
@@ -47,7 +48,7 @@ export async function issueCommand(options: any) {
       issue.title, 
       issue.body, 
       comments, 
-      relevantContext
+      relevantContext.map(result => result.chunk)
     );
 
     spinner.succeed("Issue Analysis complete!\n");
@@ -67,8 +68,8 @@ export async function issueCommand(options: any) {
     
     if (relevantContext.length > 0) {
       console.log(chalk.cyan.dim(" Relevant Code Files Discovered"));
-      relevantContext.forEach((res: any, i: number) => {
-         console.log(chalk.gray(`  │ [${i + 1}] ${res.file.replace(process.cwd(), '')} ➔ ${res.symbolPath || '(anonymous)'} (${res.score ? (res.score * 100).toFixed(1) + '%' : 'N/A'})`));
+      relevantContext.forEach(({ chunk, score }, i) => {
+        console.log(chalk.gray(`  │ [${i + 1}] ${relative(process.cwd(), chunk.file)} → ${chunk.symbolPath || "(anonymous)"} (${score.toFixed(3)})`));
       });
     }
 

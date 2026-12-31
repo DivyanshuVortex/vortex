@@ -178,16 +178,16 @@ export function classifyFile(filePath: string, rootDir?: string): FileClassifica
 /**
  * Loads ignore rules from both .gitignore and .vortexignore.
  */
-export function loadIgnoreRules(rootDir: string): Ignore {
+export function loadIgnoreRules(rootDir: string, { includeGitignore = true } = {}): Ignore {
   const ign = ignore();
 
   // Load .gitignore
-  const gitignorePath = path.join(rootDir, ".gitignore");
-  try {
-    const content = fs.readFileSync(gitignorePath, "utf-8");
-    ign.add(content);
-  } catch {
-    // No .gitignore
+  if (includeGitignore) {
+    try {
+      ign.add(fs.readFileSync(path.join(rootDir, ".gitignore"), "utf-8"));
+    } catch {
+      // No .gitignore
+    }
   }
 
   // Load .vortexignore

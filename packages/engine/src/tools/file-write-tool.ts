@@ -1,9 +1,10 @@
-import { findProjectRoot } from "@vortex/db";
 import { WorkspaceAccess } from "./workspace-access";
 import * as fs from "fs";
 import * as path from "path";
 import { AgentTool, ApprovalCallback, ToolExecutionResult } from "./tool-types";
-import { VectorStore, LocalEmbedder, chunkFile, BM25Index, classifyFile } from "@vortex/retrieval";
+import type { VectorStore, LocalEmbedder, BM25Index } from "@vortex/retrieval";
+import type { EditJournal } from "./edit-journal";
+import { invalidateWorkspaceIndex, syncWorkspaceFile } from "./file-index-sync";
 
 /**
  * FileWriteTool — Writes a file to the local codebase.
@@ -27,7 +28,7 @@ export class FileWriteTool implements AgentTool {
   private bm25Index?: BM25Index;
   private approvalCallback?: ApprovalCallback;
 
-  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback) {
+  constructor(cwd?: string, vectorStore?: VectorStore, embedder?: LocalEmbedder, bm25Index?: BM25Index, approvalCallback?: ApprovalCallback, private readonly journal?: EditJournal) {
     this.cwd = cwd || process.cwd();
     this.vectorStore = vectorStore;
     this.embedder = embedder;
@@ -75,6 +76,8 @@ export class FileWriteTool implements AgentTool {
       }
     }
 
+    if (signal?.aborted) return { status: "error", output: "Error: File write aborted." };
+
     try {
       absolutePath = new WorkspaceAccess(this.cwd).resolveWrite(filePath);
       const dir = path.dirname(absolutePath);
@@ -82,37 +85,11 @@ export class FileWriteTool implements AgentTool {
         fs.mkdirSync(dir, { recursive: true });
       }
 
-      fs.rmSync(path.join(findProjectRoot(this.cwd), ".vortex-index-generation.json"), { force: true });
-      fs.writeFileSync(absolutePath, content, "utf8");
-      
-      let ragMessage = "";
-      // RAG Synchronization: Index the newly written file
-      if (this.vectorStore && this.embedder) {
-        try {
-          const oldIds = await this.vectorStore.getIdsByFile(absolutePath);
-          if (oldIds.length > 0) {
-            await this.vectorStore.deleteByFile(absolutePath);
-            if (this.bm25Index) {
-              this.bm25Index.removeDocuments(oldIds);
-            }
-          }
+      invalidateWorkspaceIndex(this.cwd);
+      if (this.journal) this.journal.writeFile(absolutePath, content);
+      else fs.writeFileSync(absolutePath, content, "utf8");
 
-          const classification = classifyFile(absolutePath);
-          const chunks = chunkFile(absolutePath, classification);
-          if (chunks.length > 0) {
-            const embeddings = await this.embedder.embedChunks(chunks);
-            await this.vectorStore.upsert(chunks, embeddings);
-            if (this.bm25Index) {
-              this.bm25Index.addDocuments(chunks);
-
-            }
-            ragMessage = " (Successfully synced to Project Memory/RAG)";
-          }
-        } catch (ragErr: any) {
-          ragMessage = ` (Warning: Failed to sync to RAG: ${ragErr.message})`;
-        }
-      }
-
+      const ragMessage = await syncWorkspaceFile(absolutePath, this.vectorStore, this.embedder, this.bm25Index);
       return { status: "ok", output: `Success: Wrote to ${filePath} successfully.${ragMessage}` };
     } catch (err: any) {
       return { status: "error", output: `Error writing file: ${err.message}` };

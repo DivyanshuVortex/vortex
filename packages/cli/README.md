@@ -138,7 +138,7 @@ Running autonomous agents on your local machine requires strict safety rails. Vo
 - **Bounded Process Execution (`ProcessRunner`)**: Subprocesses run with a 120-second default timeout, a 1 MiB output limit, and stripped provider API keys by default.
 - **Interactive Diff Approvals**: `solve` pauses for confirmation before running terminal commands or overwriting files unless `--auto-approve` is passed (non-TTY runs without `--auto-approve` exit cleanly instead of hanging).
 - **Read-Before-Edit & Verification Gates**: Existing files must be read in the current run before editing, and `FINAL_ANSWER` is routed through `--verify` when verification is enabled.
-- **Rollback Backups**: Whenever the agent modifies a file, the original version is backed up to `.vortex_backup/`.
+- **In-memory undo**: During a `vortex solve` run, the agent can use `undo_last_edit` or `rollback_edits` under the existing approval mode. The journal covers `write_file` and `replace_in_file` and is discarded when the run ends.
 
 ---
 

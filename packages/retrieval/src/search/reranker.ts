@@ -1,4 +1,4 @@
-import { pipeline, env } from "@xenova/transformers";
+import { AutoModelForSequenceClassification, AutoTokenizer, env } from "@xenova/transformers";
 import type { Chunk } from "../types";
 import { ScoredChunk } from "../types";
 
@@ -17,15 +17,16 @@ env.useBrowserCache = false;
  * fine-tuned on MS MARCO passage ranking.
  */
 export class CrossEncoderReranker {
-  private modelPromise: Promise<any>;
   private static MODEL_NAME = "Xenova/ms-marco-MiniLM-L-6-v2";
+  private models?: ReturnType<typeof CrossEncoderReranker.loadModels>;
 
-  constructor() {
-    this.modelPromise = pipeline(
-      "text-classification",
-      CrossEncoderReranker.MODEL_NAME,
-      { quantized: true }
-    );
+  private static loadModels() {
+    return Promise.all([
+      AutoTokenizer.from_pretrained(CrossEncoderReranker.MODEL_NAME),
+      AutoModelForSequenceClassification.from_pretrained(CrossEncoderReranker.MODEL_NAME, {
+        quantized: true,
+      }),
+    ]);
   }
 
   /**
@@ -46,52 +47,32 @@ export class CrossEncoderReranker {
   ): Promise<ScoredChunk[]> {
     if (chunks.length === 0) return [];
 
-    const model = await this.modelPromise;
-
-    const pairs = chunks.map((chunk) => {
-      const header = [chunk.file, chunk.symbolPath].filter(Boolean).join(" :: ");
-      const contextContent = header ? `${header}\n${chunk.content}` : chunk.content;
-      return {
-        text: query,
-        text_pair: this.truncateForModel(contextContent),
-      };
-    });
-
+    const [tokenizer, model] = await (this.models ??= CrossEncoderReranker.loadModels());
     const scored: ScoredChunk[] = [];
 
     const BATCH_SIZE = 8;
-    for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
-      const batch = pairs.slice(i, i + BATCH_SIZE);
-      const batchChunks = chunks.slice(i, i + BATCH_SIZE);
-
-      // Run all items in the batch concurrently
-      const batchResults = await Promise.all(
-        batch.map(async (pair, j) => {
-          try {
-            const result = await model(pair.text, {
-              text_pair: pair.text_pair,
-            });
-
-            const score = Array.isArray(result)
-              ? (result[0] as any)?.score ?? 0
-              : (result as any)?.score ?? 0;
-
-            return {
-              chunk: batchChunks[j]!,
-              score,
-              source: "reranker" as const,
-            };
-          } catch {
-            return {
-              chunk: batchChunks[j]!,
-              score: -1,
-              source: "reranker" as const,
-            };
-          }
-        })
-      );
-
-      scored.push(...batchResults);
+    for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
+      const batch = chunks.slice(i, i + BATCH_SIZE);
+      const passages = batch.map(chunk => {
+        const header = [chunk.file, chunk.symbolPath].filter(Boolean).join(" :: ");
+        return this.truncateForModel(header ? `${header}\n${chunk.content}` : chunk.content);
+      });
+      const inputs = tokenizer(batch.map(() => query), {
+        text_pair: passages,
+        padding: true,
+        truncation: true,
+        max_length: 512,
+      });
+      const { logits } = await model(inputs);
+      const rows = logits.tolist() as number[][];
+      if (rows.length !== batch.length || rows.some(row => row.length !== 1 || !Number.isFinite(row[0]))) {
+        throw new Error("The reranker returned invalid relevance logits.");
+      }
+      scored.push(...batch.map((chunk, j) => ({
+        chunk,
+        score: 1 / (1 + Math.exp(-rows[j]![0]!)),
+        source: "reranker" as const,
+      })));
     }
 
     scored.sort((a, b) => b.score - a.score);

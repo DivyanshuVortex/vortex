@@ -1,5 +1,5 @@
 import { AgentTool, ToolExecutionResult } from "./tool-types";
-import { HybridRetriever } from "@vortex/retrieval";
+import type { HybridRetriever } from "@vortex/retrieval";
 
 export class RagSearchTool implements AgentTool {
   name = "rag_search";
@@ -7,11 +7,7 @@ export class RagSearchTool implements AgentTool {
   description =
     'Search the Project Memory (RAG) to recall what was written in previous files or understand how files connect. Args: {"query": "What CSS classes are defined in style.css?"}. Returns the most relevant code chunks and their dependency graph context.';
 
-  private hybridRetriever: HybridRetriever;
-
-  constructor(hybridRetriever: HybridRetriever) {
-    this.hybridRetriever = hybridRetriever;
-  }
+  constructor(private readonly hybridRetriever: Pick<HybridRetriever, "search">) {}
 
   async execute(args: Record<string, string>): Promise<string> {
     const result = await this.executeStructured(args);

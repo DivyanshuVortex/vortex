@@ -7,7 +7,6 @@ const VORTEX_IGNORES = [
   ".vortex-hnsw.bin",
   ".vortex-hnsw.map.json",
   ".vortex-index-generation.json",
-  ".vortex_backup/",
 ];
 
 export function ensureVortexGitignore(root: string): boolean {

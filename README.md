@@ -154,7 +154,6 @@ The default retrieval profile uses 50 vector candidates, 50 BM25 candidates, 25 
 - `.vortex-hnsw.bin` stores the HNSW vector index
 - `.vortex-hnsw.map.json` maps HNSW labels to chunk IDs
 - `.vortex-index-generation.json` records the derived index generation
-- `.vortex_backup/` stores rollback copies made by the agent
 
 These paths are added to `.gitignore` by `vortex init`. A generation mismatch triggers a synchronous index rebuild before search results are returned.
 
@@ -192,7 +191,7 @@ Running autonomous agents on your local machine requires strict safety rails. Vo
 - **Interactive Diff Approvals**: `solve` pauses for confirmation before running terminal commands or overwriting files unless `--auto-approve` is passed (non-TTY runs without `--auto-approve` exit instead of hanging).
 - **Read-Before-Edit & Verification Gates**: Existing files must be read in the current run (matching on-disk SHA-1 hash) before editing, and `FINAL_ANSWER` is routed through `--verify` when verification is enabled.
 - **Review Citation Grounding**: `ReviewOrchestrator` flags findings whose cited files do not exist in the workspace (`[UNVERIFIED FILE]`) and fails explicitly if a review stage errors.
-- **Rollback Backups**: Whenever the agent modifies a file, the original version is backed up to `.vortex_backup/`.
+- **In-memory undo**: During a `vortex solve` run, `undo_last_edit` reverses the last file tool change and `rollback_edits` reverses all recorded changes. Rollback stops at a file changed outside the journal. History is discarded when the run ends, and shell changes are outside the journal.
 
 ---
 

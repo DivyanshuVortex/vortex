@@ -5,6 +5,7 @@ import { createGeminiClient, generateWithRetry } from "../llm/llm";
 import { execSync } from "child_process";
 import * as crypto from "crypto";
 import { Prompts } from "@vortex/shared";
+import type { Chunk } from "@vortex/retrieval";
 
 export class IntelligenceAgent {
   private client: GoogleGenAI | null;
@@ -111,7 +112,7 @@ Query: "${query}"`;
     }
   }
 
-  public async generateIssueAnalysis(issueTitle: string, issueBody: string, comments: any[], relevantContext: any[]): Promise<string> {
+  public async generateIssueAnalysis(issueTitle: string, issueBody: string, comments: any[], relevantContext: Chunk[]): Promise<string> {
     const contextStr = relevantContext.map((c, i) => `--- Chunk ${i + 1} (${c.file} - ${c.symbolPath || 'anonymous'}) ---\n${c.content}`).join('\n\n');
     const commentsStr = comments.map((c, i) => `Comment ${i + 1} (@${c.user?.login}): ${c.body}`).join('\n');
     const prompt = Prompts.issueAnalysis(issueTitle, issueBody, commentsStr, contextStr);

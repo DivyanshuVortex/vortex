@@ -96,18 +96,24 @@ export class VectorStore {
   /**
    * Upsert chunks and their embeddings into both SQLite and HNSW.
    */
-  public async upsert(chunks: Chunk[], embeddings: number[][]): Promise<void> {
+  public async upsert(
+    chunks: Chunk[],
+    embeddings: Array<number[] | null>,
+    { refreshDependencies = true } = {},
+  ): Promise<void> {
     if (chunks.length === 0 || chunks.length !== embeddings.length) {
       throw new Error("Chunks and embeddings length mismatch or empty.");
     }
-    if (embeddings.some((embedding) => !embedding)) {
+    if (chunks.some((_, i) => embeddings[i] === undefined)) {
       throw new Error("Embedding batch contains an empty vector.");
     }
 
     // DB upsert via Prisma transaction
     await this.db.$transaction(
-      chunks.map((chunk, i) =>
-        this.db.chunk.upsert({
+      chunks.map((chunk, i) => {
+        const vector = embeddings[i];
+        const embedding = vector ? serializeEmbedding(vector) : null;
+        return this.db.chunk.upsert({
           where: { id: chunk.id },
           update: {
             file: chunk.file,
@@ -125,7 +131,7 @@ export class VectorStore {
             endLine: chunk.endLine,
             hash: chunk.hash,
             content: chunk.content,
-            embedding: serializeEmbedding(embeddings[i]!),
+            embedding,
           },
           create: {
             id: chunk.id,
@@ -144,19 +150,23 @@ export class VectorStore {
             endLine: chunk.endLine,
             hash: chunk.hash,
             content: chunk.content,
-            embedding: serializeEmbedding(embeddings[i]!),
+            embedding,
           },
-        })
-      )
+        });
+      })
     );
 
-    await this.refreshDependencyEdges(chunks);
+    if (refreshDependencies) await this.refreshDependencyEdges(chunks);
 
     // HNSW upsert
     if (this.hnswIndex) {
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i]!;
-        const embedding = embeddings[i]!;
+        const embedding = embeddings[i];
+        if (embedding === null) {
+          this.removeHnswPoint(chunk.id);
+          continue;
+        }
 
         let label = this.idToLabel.get(chunk.id);
         if (label === undefined) {
@@ -234,7 +244,7 @@ export class VectorStore {
     if (candidates.length === 0) return [];
 
     const chunkIds = candidates.map((c) => c.id);
-    const whereClause: any = { id: { in: chunkIds } };
+    const whereClause: any = { id: { in: chunkIds }, embedding: { not: null } };
     if (filter?.file) whereClause.file = filter.file;
     if (filter?.kind) whereClause.kind = filter.kind;
 
@@ -271,7 +281,7 @@ export class VectorStore {
   ): Promise<RetrievalResult[]> {
     if (limit <= 0) return [];
 
-    const whereClause: any = {};
+    const whereClause: any = { embedding: { not: null } };
     if (filter?.file) whereClause.file = filter.file;
     if (filter?.kind) whereClause.kind = filter.kind;
 
@@ -291,15 +301,9 @@ export class VectorStore {
       if (page.length === 0) break;
 
       for (const row of page) {
-        let similarity = -1;
-        if (row.embedding) {
-          try {
-            const chunkEmbedding = parseStoredEmbedding(row.embedding);
-            if (chunkEmbedding) similarity = cosineSimilarity(queryEmbedding, chunkEmbedding);
-          } catch {
-            // Invalid embedding
-          }
-        }
+        const chunkEmbedding = parseStoredEmbedding(row.embedding);
+        if (!chunkEmbedding) continue;
+        const similarity = cosineSimilarity(queryEmbedding, chunkEmbedding);
 
         if (topK.length < limit || similarity > topK[topK.length - 1]!.similarity) {
           let insertAt = topK.length;
@@ -356,16 +360,7 @@ export class VectorStore {
 
     if (this.hnswIndex) {
       for (const id of ids) {
-        const label = this.idToLabel.get(id);
-        if (label !== undefined) {
-          try {
-            this.hnswIndex.markDelete(label);
-          } catch {
-            // Label might not exist in the loaded index.
-          }
-          this.idToLabel.delete(id);
-          this.labelToId.delete(label);
-        }
+        this.removeHnswPoint(id);
       }
       this.indexDirty = true;
     }
@@ -389,7 +384,39 @@ export class VectorStore {
     }
   }
 
-  private async refreshDependencyEdges(chunks: Chunk[]): Promise<void> {
+  private removeHnswPoint(id: string): void {
+    const label = this.idToLabel.get(id);
+    if (label === undefined) return;
+    try {
+      this.hnswIndex.markDelete(label);
+    } catch {
+      // Label might not exist in the loaded index.
+    }
+    this.idToLabel.delete(id);
+    this.labelToId.delete(label);
+  }
+
+  public async rebuildDependencyEdges(): Promise<void> {
+    const pageSize = 200;
+    let cursor: string | undefined;
+
+    while (true) {
+      const page = await this.db.chunk.findMany({
+        select: { id: true, dependencies: true },
+        orderBy: { id: "asc" },
+        take: pageSize,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+      await this.refreshDependencyEdges(page.map(({ id, dependencies }) => ({
+        id,
+        dependencies: JSON.parse(dependencies) as string[],
+      })));
+      if (page.length < pageSize) return;
+      cursor = page[page.length - 1]!.id;
+    }
+  }
+
+  private async refreshDependencyEdges(chunks: Array<Pick<Chunk, "id" | "dependencies">>): Promise<void> {
     if (chunks.length === 0) return;
 
     const BATCH_SIZE = 200;
@@ -475,14 +502,19 @@ export class VectorStore {
    * Persist the HNSW index to disk.
    */
   public saveHnswIndex(rootDir?: string): void {
-    if (!this.hnswIndex || !this.indexDirty) return;
-
     const indexPath = rootDir
       ? path.join(rootDir, HNSW_INDEX_FILE)
       : HNSW_INDEX_FILE;
     const mapPath = rootDir
       ? path.join(rootDir, HNSW_MAP_FILE)
       : HNSW_MAP_FILE;
+
+    if (!this.hnswIndex) {
+      fs.rmSync(indexPath, { force: true });
+      fs.rmSync(mapPath, { force: true });
+      return;
+    }
+    if (!this.indexDirty) return;
 
     const indexTempPath = `${indexPath}.tmp`;
     const mapTempPath = `${mapPath}.tmp`;

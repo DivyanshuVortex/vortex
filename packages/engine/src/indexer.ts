@@ -7,6 +7,7 @@ import {
   scanFiles,
   HybridRetriever,
   classifyFile,
+  loadIgnoreRules,
   Chunk,
   RetrievalResult,
   ScannedFile,
@@ -14,7 +15,8 @@ import {
   dbChunkToChunk,
   GraphRetriever,
   CrossEncoderReranker,
-  DEFAULT_RETRIEVAL_PROFILE,
+  QueryPlanner,
+  plannedHybridSearch,
 } from "@vortex/retrieval";
 import { IntelligenceAgent } from "./context/intelligence";
 import { createQueryChunk, SUPPORTED_EXTENSIONS } from "@vortex/shared";
@@ -28,7 +30,6 @@ import { openDatabase, findProjectRoot, getIndexGeneration, setIndexGeneration, 
 
 const FILE_BATCH_SIZE = 20;
 const EMBED_BATCH_SIZE = 50;
-const DB_BATCH_SIZE = 100;
 
 export interface IndexerOptions {
   onProgress?: (progress: { processed: number; total: number; elapsed: number; estimatedRemaining: number }) => void;
@@ -38,6 +39,7 @@ export class Indexer {
   private embedder?: LocalEmbedder;
   private store: VectorStore;
   private bm25Index: BM25Index;
+  private readonly reranker = new CrossEncoderReranker();
 
   private root: string;
   private db!: PrismaClient;
@@ -72,21 +74,23 @@ export class Indexer {
     // ── Discover files ──
     const scannedFiles: ScannedFile[] = [];
 
+    let trackedFiles: string[] | undefined;
     if (isGitRepo(cwd)) {
       try {
-        const tracked = listTrackedFiles(root);
-        for (const file of tracked) {
-          const classification = classifyFile(file, root);
-          if (classification.shouldIndex) {
-            scannedFiles.push({ path: file, classification });
-          }
-        }
+        trackedFiles = listTrackedFiles(root);
       } catch (e) {
         console.warn("Failed to list git-tracked files:", e);
       }
     }
 
-    if (scannedFiles.length === 0) {
+    if (trackedFiles) {
+      const ignoreRules = loadIgnoreRules(root, { includeGitignore: false });
+      for (const file of trackedFiles) {
+        if (ignoreRules.ignores(path.relative(root, file))) continue;
+        const classification = classifyFile(file, root);
+        if (classification.shouldIndex) scannedFiles.push({ path: file, classification });
+      }
+    } else {
       for await (const scanned of scanFiles(root)) {
         scannedFiles.push(scanned);
       }
@@ -102,6 +106,7 @@ export class Indexer {
     for (let i = 0; i < scannedFiles.length; i += FILE_BATCH_SIZE) {
       const batch = scannedFiles.slice(i, i + FILE_BATCH_SIZE);
       const allBatchChunks: Chunk[] = [];
+      const metadataChunks: Chunk[] = [];
       const batchFilePaths: string[] = [];
 
       // Parse all files in batch (CPU-bound, sequential is fine)
@@ -116,6 +121,7 @@ export class Indexer {
           }
 
           allBatchChunks.push(...chunks);
+          if (!scanned.classification.shouldEmbed) metadataChunks.push(...chunks);
         } catch (err) {
           console.warn(`Failed to parse ${scanned.path}:`, err);
         }
@@ -162,21 +168,31 @@ export class Indexer {
         where: { id: { in: allBatchChunks.map(c => c.id) } },
         select: { id: true, hash: true, embedding: true },
       });
-      const existingEmbeddings = new Map(
-        existingChunks.filter(c => hasCurrentEmbedding(c.embedding)).map(c => [c.id, c.hash])
-      );
-      const chunksToEmbed = allBatchChunks.filter(
-        c => existingEmbeddings.get(c.id) !== c.hash
-      );
-      chunksReused += allBatchChunks.length - chunksToEmbed.length;
+      const existingById = new Map(existingChunks.map(chunk => [chunk.id, chunk]));
+      const metadataIds = new Set(metadataChunks.map(chunk => chunk.id));
+      const embeddableChunks = allBatchChunks.filter(chunk => !metadataIds.has(chunk.id));
+      const chunksToEmbed = embeddableChunks.filter(chunk => {
+        const existing = existingById.get(chunk.id);
+        return !existing || existing.hash !== chunk.hash || !hasCurrentEmbedding(existing.embedding);
+      });
+      chunksReused += embeddableChunks.length - chunksToEmbed.length;
+
+      const metadataToWrite = metadataChunks.filter(chunk => {
+        const existing = existingById.get(chunk.id);
+        return !existing || existing.hash !== chunk.hash || existing.embedding !== null;
+      });
+      if (metadataToWrite.length > 0) {
+        await this.store.upsert(metadataToWrite, metadataToWrite.map(() => null), {
+          refreshDependencies: false,
+        });
+      }
 
       // ── Embed changed chunks in sub-batches ──
       for (let j = 0; j < chunksToEmbed.length; j += EMBED_BATCH_SIZE) {
         const embedBatch = chunksToEmbed.slice(j, j + EMBED_BATCH_SIZE);
 
         const embeddings = await this.getEmbedder().embedChunks(embedBatch);
-        // DB upsert in sub-batches
-        await this.store.upsertBatch(embedBatch, embeddings, DB_BATCH_SIZE);
+        await this.store.upsert(embedBatch, embeddings, { refreshDependencies: false });
         chunksEmbedded += embedBatch.length;
       }
 
@@ -211,6 +227,8 @@ export class Indexer {
     } catch (err) {
       console.warn("Failed to clean up stale file chunks:", err);
     }
+
+    await this.store.rebuildDependencyEdges();
 
     // ── Persist indices ──
     // Save BM25
@@ -268,141 +286,58 @@ export class Indexer {
    * If BM25 index is empty, attempts to recover from persisted file or rebuild from DB.
    */
   async hybridSearch(query: string, limit: number = 10): Promise<RetrievalResult[]> {
-    await this.initialize();
-
-    await this.ensureIndexConsistency();
-
-    // ── BM25 Recovery ──
-    if (this.bm25Index.documentCount === 0) {
-      const recovered = await this.recoverBM25Index();
-      if (!recovered) {
-        console.warn("[Indexer] BM25 index could not be recovered. Hybrid search will use vector-only.");
-      }
-    }
-
-    // ── Initialize HNSW if needed ──
-    try {
-      await this.store.initHnswIndex(this.root);
-    } catch {
-      // HNSW not available, will use brute-force
-    }
-
-    const retriever = new HybridRetriever(
-      this.store,
-      this.bm25Index,
-      this.getEmbedder(),
-      this.retrievalDependencies()
-    );
-
-    if (process.env.DEBUG) console.log(`Running hybrid search for: "${query}"...`);
+    if (!query.trim()) return [];
+    const retriever = await this.prepareHybridRetriever();
     return retriever.search(query, { topK: limit });
   }
 
   async plannedHybridSearch(query: string, limit: number = 20, expand = false): Promise<RetrievalResult[]> {
-    await this.initialize();
-    await this.ensureIndexConsistency();
-
-    if (this.bm25Index.documentCount === 0) {
-      await this.recoverBM25Index();
-    }
-
-    await this.store.initHnswIndex(this.root);
-    const retriever = new HybridRetriever(this.store, this.bm25Index, this.getEmbedder(), this.retrievalDependencies());
-    const queries = [query];
-    if (expand) {
-      try {
-        queries.push(...await new IntelligenceAgent().expandQuery(query));
-      } catch {}
-    }
-
-    const uniqueQueries = Array.from(new Set(queries));
-    const perQueryResults = await Promise.all(
-      uniqueQueries.map((plannedQuery) =>
-        retriever.search(plannedQuery, {
-          topK: Math.max(limit, DEFAULT_RETRIEVAL_PROFILE.rerankCandidates),
-          useReranker: false,
-        })
-      )
-    );
-
-    const merged = new Map<string, RetrievalResult>();
-    for (const results of perQueryResults) {
-      for (const result of results) {
-        const previous = merged.get(result.chunk.id);
-        if (!previous || result.score > previous.score) merged.set(result.chunk.id, result);
-      }
-    }
-
-    const candidates = Array.from(merged.values())
-      .sort((left, right) => right.score - left.score)
-      .slice(0, Math.max(limit, DEFAULT_RETRIEVAL_PROFILE.rerankCandidates));
-
-    if (candidates.length === 0 || limit <= 0) {
-      return [];
-    }
-
-    let rankedCandidates: RetrievalResult[] = candidates;
-    try {
-      const reranker = new CrossEncoderReranker();
-      const reranked = await reranker.rerank(
-        query,
-        candidates.map((c) => c.chunk),
-        candidates.length
-      );
-      rankedCandidates = reranked.map((scored) => ({
-        chunk: scored.chunk,
-        score: scored.score,
-        source: "hybrid" as const,
-      }));
-    } catch {
-      rankedCandidates = candidates;
-    }
-
-    const selected: RetrievalResult[] = [];
-    const fileCounts = new Map<string, number>();
-    let estimatedTokens = 0;
-
-    for (const result of rankedCandidates) {
-      if (selected.length >= limit) break;
-
-      const fileCount = fileCounts.get(result.chunk.file) ?? 0;
-      if (fileCount >= DEFAULT_RETRIEVAL_PROFILE.maxChunksPerFile) continue;
-
-      const estimatedChunkTokens = Math.ceil(result.chunk.content.length / 4);
-      if (
-        estimatedTokens + estimatedChunkTokens > DEFAULT_RETRIEVAL_PROFILE.contextTokenBudget &&
-        selected.length > 0
-      ) {
-        continue;
-      }
-
-      selected.push({ ...result, rank: selected.length + 1 });
-      fileCounts.set(result.chunk.file, fileCount + 1);
-      estimatedTokens += estimatedChunkTokens;
-    }
-
-    return selected;
+    if (!query.trim()) return [];
+    const retriever = await this.prepareHybridRetriever();
+    const planner = new QueryPlanner(expand ? query => new IntelligenceAgent().expandQuery(query) : undefined);
+    return plannedHybridSearch(query, retriever, planner, { topK: limit, profile: { finalChunks: limit } });
   }
 
-  private async ensureIndexConsistency(): Promise<void> {
-    const generation = await getIndexGeneration(this.db);
-    const generationPath = path.join(this.root, ".vortex-index-generation.json");
-    let storedGeneration: number | null = null;
-
-    try {
-      if (fs.existsSync(generationPath)) {
-        storedGeneration = JSON.parse(fs.readFileSync(generationPath, "utf8")).generation ?? null;
+  private async prepareHybridRetriever(): Promise<HybridRetriever> {
+    await this.initialize();
+    const rebuilt = await this.ensureIndexConsistency();
+    if (!rebuilt) {
+      try {
+        await this.store.initHnswIndex(this.root);
+      } catch (error) {
+        this.store = new VectorStore(undefined, this.db);
+        if (process.env.DEBUG) console.warn("[Indexer] Using exact vector search:", error);
       }
-    } catch {
-      storedGeneration = null;
     }
 
-    if (storedGeneration === generation && !(await this.needsRecovery())) return;
+    const db = this.db;
+    return new HybridRetriever(this.store, this.bm25Index, {
+      embedChunks: chunks => this.getEmbedder().embedChunks(chunks),
+    }, {
+      loadChunks: async ids => (await db.chunk.findMany({ where: { id: { in: [...ids] } } })).map(dbChunkToChunk),
+      graphRetriever: new GraphRetriever(db),
+      reranker: this.reranker,
+    });
+  }
+
+  private async ensureIndexConsistency(): Promise<boolean> {
+    const generation = await getIndexGeneration(this.db);
+    const generationPath = path.join(this.root, ".vortex-index-generation.json");
+    const persistedBM25 = await this.readPersistedBM25(generation);
+    if (persistedBM25) {
+      this.bm25Index = persistedBM25;
+      return false;
+    }
 
     const allChunks = await this.store.loadAllChunks();
     this.bm25Index.rebuild(allChunks);
-    await this.store.rebuildHnswFromDB();
-    this.store.saveHnswIndex(this.root);
+    try {
+      await this.store.rebuildHnswFromDB();
+      this.store.saveHnswIndex(this.root);
+    } catch (error) {
+      this.store = new VectorStore(undefined, this.db);
+      if (process.env.DEBUG) console.warn("[Indexer] Using exact vector search:", error);
+    }
 
     const bm25Path = path.join(this.root, ".vortex-bm25.json");
     const bm25TempPath = `${bm25Path}.tmp`;
@@ -412,6 +347,7 @@ export class Indexer {
     const generationTempPath = `${generationPath}.tmp`;
     fs.writeFileSync(generationTempPath, JSON.stringify({ generation }));
     fs.renameSync(generationTempPath, generationPath);
+    return true;
   }
 
   private resolveRoot(cwd: string): string {
@@ -429,64 +365,18 @@ export class Indexer {
   async needsRecovery(cwd = this.root): Promise<boolean> {
     await this.initialize(this.resolveRoot(cwd));
     if (await this.store.getChunkCount() === 0) return true;
+    return !(await this.readPersistedBM25(await getIndexGeneration(this.db)));
+  }
+
+  private async readPersistedBM25(generation: number): Promise<BM25Index | undefined> {
     try {
       const marker = JSON.parse(fs.readFileSync(path.join(this.root, ".vortex-index-generation.json"), "utf8"));
-      if (marker.generation !== await getIndexGeneration(this.db)) return true;
+      if (marker.generation !== generation) return;
       const index = new BM25Index();
       index.importIndex(JSON.parse(fs.readFileSync(path.join(this.root, ".vortex-bm25.json"), "utf8")));
-      return index.documentCount !== await this.store.getChunkCount();
+      if (index.documentCount === await this.store.getChunkCount()) return index;
     } catch {
-      return true;
+      return;
     }
-  }
-
-  private retrievalDependencies() {
-    return {
-      loadChunks: async (ids: readonly string[]) => (await this.db.chunk.findMany({ where: { id: { in: [...ids] } } })).map(dbChunkToChunk),
-      graphRetriever: new GraphRetriever(this.db),
-    };
-  }
-
-  /**
-   * Attempts to recover the BM25 index from persisted file or database.
-   * Returns true if recovery was successful.
-   */
-  private async recoverBM25Index(): Promise<boolean> {
-    // Try loading from persisted file first
-    const bm25Path = path.join(this.root, ".vortex-bm25.json");
-    if (fs.existsSync(bm25Path)) {
-      try {
-        const data = JSON.parse(fs.readFileSync(bm25Path, "utf-8"));
-        this.bm25Index.importIndex(data);
-        if (this.bm25Index.documentCount > 0) {
-          if (process.env.DEBUG) console.log(`Loaded BM25 index (${this.bm25Index.documentCount} documents)`);
-          return true;
-        }
-      } catch (err) {
-        console.warn("[Indexer] BM25 index file corrupt, rebuilding from database...");
-      }
-    }
-
-    // Rebuild from database
-    try {
-      const allChunks = await this.store.loadAllChunks();
-      if (allChunks.length > 0) {
-        this.bm25Index.rebuild(allChunks);
-        if (process.env.DEBUG) console.log(`Rebuilt BM25 index from database (${this.bm25Index.documentCount} documents)`);
-
-        // Persist the recovered index
-        try {
-          const tempPath = `${bm25Path}.tmp`;
-          fs.writeFileSync(tempPath, JSON.stringify(this.bm25Index.exportIndex()));
-          fs.renameSync(tempPath, bm25Path);
-        } catch {}
-
-        return true;
-      }
-    } catch (err) {
-      console.warn("[Indexer] Failed to rebuild BM25 from database:", err);
-    }
-
-    return false;
   }
 }

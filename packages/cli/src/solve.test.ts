@@ -8,6 +8,12 @@ import * as ts from "typescript";
 function loadSolve(file: "solve" | "solve-issue") {
   const errors: string[] = [];
   const runs: any[] = [];
+  const indexerRoots: string[] = [];
+  const retrievalCalls: Array<[string, number]> = [];
+  const journals: object[] = [];
+  const writeJournals: Array<object | undefined> = [];
+  const historyTools: Array<{ journal: object; name: string }> = [];
+  let ragSearch: ((query: string, config: { topK: number }) => Promise<unknown>) | undefined;
   let initialized = 0;
   let discoveries = 0;
   let prompts = 0;
@@ -18,6 +24,13 @@ function loadSolve(file: "solve" | "solve-issue") {
     constructor(...args: any[]) {}
   }
   const engine = {
+    Indexer: class {
+      constructor(root: string) { indexerRoots.push(root); }
+      async hybridSearch(query: string, limit: number) {
+        retrievalCalls.push([query, limit]);
+        return [];
+      }
+    },
     AutonomousAgent: class {
       registerTools() {}
       async run(input: unknown, options: unknown) {
@@ -30,11 +43,27 @@ function loadSolve(file: "solve" | "solve-issue") {
       async generateExecutionPlan() { return JSON.stringify({ summary: "Update code", steps: [] }); }
     },
     FileReadTool: Tool,
-    FileWriteTool: Tool,
-    FileEditTool: Tool,
+    FileWriteTool: class {
+      constructor(_root: string, _store: unknown, _embedder: unknown, _index: unknown, _approval: unknown, journal?: object) {
+        writeJournals.push(journal);
+      }
+    },
+    FileEditTool: class {
+      constructor(_root: string, _store: unknown, _embedder: unknown, _index: unknown, _approval: unknown, journal?: object) {
+        writeJournals.push(journal);
+      }
+    },
+    EditJournal: class {
+      constructor() { journals.push(this); }
+    },
+    EditHistoryTool: class {
+      constructor(journal: object, name: string) { historyTools.push({ journal, name }); }
+    },
     ShellExecuteTool: Tool,
     GrepTool: Tool,
-    RagSearchTool: Tool,
+    RagSearchTool: class {
+      constructor(retriever: { search: typeof ragSearch }) { ragSearch = retriever.search; }
+    },
     WebSearchTool: Tool,
     formatLLMUsage: () => "",
     discoverRepoConventions: (root: string) => {
@@ -51,9 +80,9 @@ function loadSolve(file: "solve" | "solve-issue") {
     fs: {},
     path,
     "@vortex/engine": engine,
-    "@vortex/db": { initDatabase: async () => { initialized++; } },
+    "@vortex/db": { openDatabase: async () => { initialized++; } },
     "@vortex/git": { isGitRepo: () => false },
-    "@vortex/retrieval": { VectorStore: Tool, LocalEmbedder: Tool, BM25Index: Tool, HybridRetriever: Tool },
+    "@vortex/retrieval": { VectorStore: Tool, LocalEmbedder: Tool, BM25Index: Tool },
     "../utils/gitignore": {},
     "@vortex/github": {},
     "./solve": {},
@@ -70,7 +99,14 @@ function loadSolve(file: "solve" | "solve-issue") {
     process: fakeProcess,
     console: { log() {}, warn() {}, error: (message: string) => errors.push(message) },
   });
-  return { exports, fakeProcess, errors, runs, counts: () => ({ initialized, discoveries, prompts }) };
+  return {
+    exports, fakeProcess, errors, runs, indexerRoots, retrievalCalls, journals, writeJournals, historyTools,
+    searchThroughTool: (query: string) => {
+      assert.ok(ragSearch);
+      return ragSearch(query, { topK: 20 });
+    },
+    counts: () => ({ initialized, discoveries, prompts }),
+  };
 }
 
 test("solve and solve-issue require approval before any work in a non-TTY", async () => {
@@ -93,4 +129,29 @@ test("auto-approve skips the plan prompt and verification only runs when explici
     assert.equal(harness.runs[0].verifyCommand, verify === true ? "pnpm run build && pnpm run test" : typeof verify === "string" ? verify : undefined);
     assert.deepEqual(harness.counts(), { initialized: 1, discoveries: verify === true ? 1 : 0, prompts: 0 });
   }
+});
+
+test("solve shares its repository index between initial retrieval and rag_search", async () => {
+  const harness = loadSolve("solve");
+  await harness.exports.solveCommand("Find the entry point", { autoApprove: true });
+  assert.deepEqual(harness.errors, []);
+  await harness.searchThroughTool("Find the helper");
+  assert.deepEqual(harness.indexerRoots, ["/repository"]);
+  assert.deepEqual(harness.retrievalCalls, [["Find the entry point", 15], ["Find the helper", 20]]);
+});
+
+test("solve shares each run's journal only with that run's file and history tools", async () => {
+  const harness = loadSolve("solve");
+  await harness.exports.solveCommand("First run", { autoApprove: true });
+  await harness.exports.solveCommand("Second run", { autoApprove: true });
+  assert.deepEqual(harness.errors, []);
+  assert.equal(harness.journals.length, 2);
+  assert.notEqual(harness.journals[0], harness.journals[1]);
+  for (const [i, journal] of harness.journals.entries()) {
+    assert.equal(harness.writeJournals[i * 2], journal);
+    assert.equal(harness.writeJournals[i * 2 + 1], journal);
+    assert.ok(harness.historyTools.slice(i * 2, i * 2 + 2).every(tool => tool.journal === journal));
+  }
+  assert.deepEqual(harness.historyTools.map(tool => tool.name),
+    ["undo_last_edit", "rollback_edits", "undo_last_edit", "rollback_edits"]);
 });

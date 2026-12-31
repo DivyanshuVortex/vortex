@@ -12,16 +12,8 @@ const MODEL_MAX_TOKENS = 256;
 const EFFECTIVE_MAX_TOKENS = 250;
 
 export class LocalEmbedder {
-  private extractorPromise: Promise<FeatureExtractionPipeline>;
-  private tokenizerPromise: Promise<PreTrainedTokenizer>;
-
-  constructor() {
-    this.extractorPromise = pipeline('feature-extraction', MODEL_NAME, {
-      quantized: true,
-    }) as Promise<FeatureExtractionPipeline>;
-
-    this.tokenizerPromise = AutoTokenizer.from_pretrained(MODEL_NAME);
-  }
+  private extractorPromise?: Promise<FeatureExtractionPipeline>;
+  private tokenizerPromise?: Promise<PreTrainedTokenizer>;
 
   /**
    * Format a chunk for embedding.
@@ -30,7 +22,7 @@ export class LocalEmbedder {
    * as fits within the model's actual token limit (not a char estimate).
    */
   public async formatChunk(chunk: Chunk): Promise<string> {
-    const tokenizer = await this.tokenizerPromise;
+    const tokenizer = await (this.tokenizerPromise ??= AutoTokenizer.from_pretrained(MODEL_NAME));
 
     // Build structured metadata prefix
     const metaParts: string[] = [];
@@ -109,7 +101,9 @@ export class LocalEmbedder {
     if (chunks.length === 0) return [];
 
     const EMBED_BATCH_SIZE = 32;
-    const extractor = await this.extractorPromise;
+    const extractor = await (this.extractorPromise ??= pipeline("feature-extraction", MODEL_NAME, {
+      quantized: true,
+    }) as Promise<FeatureExtractionPipeline>);
     const results: number[][] = [];
 
     for (let i = 0; i < chunks.length; i += EMBED_BATCH_SIZE) {

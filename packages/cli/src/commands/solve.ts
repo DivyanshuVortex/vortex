@@ -9,6 +9,8 @@ import {
   FileReadTool,
   FileWriteTool,
   FileEditTool,
+  EditJournal,
+  EditHistoryTool,
   ShellExecuteTool,
   GrepTool,
   RagSearchTool,
@@ -20,9 +22,9 @@ import {
   formatLLMUsage,
   discoverRepoConventions
 } from "@vortex/engine";
-import { initDatabase } from "@vortex/db";
+import { openDatabase } from "@vortex/db";
 import { getGitRoot, isGitRepo } from "@vortex/git";
-import { VectorStore, LocalEmbedder, BM25Index, HybridRetriever } from "@vortex/retrieval";
+import { BM25Index, LocalEmbedder, VectorStore } from "@vortex/retrieval";
 import { ensureVortexGitignore } from "../utils/gitignore";
 
 export async function solveCommand(prompt: string, options: { autoApprove?: boolean; maxSteps?: number; contextChunks?: AgentContextChunk[]; newProject?: string; verify?: string | boolean } = {}) {
@@ -64,15 +66,12 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
 
   console.log(`\n  ${chalk.cyan('◆')} Vortex  ·  solve\n`);
 
-  await initDatabase();
+  const db = await openDatabase(rootPath);
 
   const spinner = ora("Reading codebase...").start();
 
   try {
-    const vectorStore = new VectorStore();
-    const bm25Index = new BM25Index();
-    const embedder = new LocalEmbedder();
-    const hybridRetriever = new HybridRetriever(vectorStore, bm25Index, embedder);
+    const indexer = new Indexer(rootPath);
     const agent = new AutonomousAgent();
 
     if (options.maxSteps !== undefined) {
@@ -81,9 +80,8 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
 
     if (!options.contextChunks || options.contextChunks.length === 0) {
       try {
-        const indexer = new Indexer();
         const relevantContext = await indexer.hybridSearch(prompt, 15);
-        options.contextChunks = relevantContext.map((res: any) => ({
+        options.contextChunks = relevantContext.map(res => ({
           file: res.chunk.file,
           symbolPath: res.chunk.symbolPath || "anonymous",
           content: res.chunk.content,
@@ -201,13 +199,19 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     };
 
 
+    const writeStore = new VectorStore(undefined, db);
+    const writeEmbedder = new LocalEmbedder();
+    const writeBM25 = new BM25Index();
+    const journal = new EditJournal(rootPath);
     agent.registerTools([
       new FileReadTool(rootPath),
-      new FileWriteTool(rootPath, vectorStore, embedder, bm25Index, approvalCallback),
-      new FileEditTool(rootPath, vectorStore, embedder, bm25Index, approvalCallback),
+      new FileWriteTool(rootPath, writeStore, writeEmbedder, writeBM25, approvalCallback, journal),
+      new FileEditTool(rootPath, writeStore, writeEmbedder, writeBM25, approvalCallback, journal),
+      new EditHistoryTool(journal, "undo_last_edit", approvalCallback, writeStore, writeEmbedder, writeBM25),
+      new EditHistoryTool(journal, "rollback_edits", approvalCallback, writeStore, writeEmbedder, writeBM25),
       new ShellExecuteTool(rootPath, approvalCallback),
       new GrepTool(rootPath),
-      new RagSearchTool(hybridRetriever),
+      new RagSearchTool({ search: (query, config) => indexer.hybridSearch(query, config?.topK) }),
       new WebSearchTool(),
     ]);
 
@@ -248,6 +252,11 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
           }
         },
         onToolResult: (toolName, toolResult) => {
+          if (toolName === "undo_last_edit" || toolName === "rollback_edits") {
+            spinner.stop();
+            console.log(toolResult);
+            spinner.start("Thinking...");
+          }
           if ((toolName === "write_file" || toolName === "replace_in_file") && toolResult.startsWith("Success")) {
             spinner.stop();
             try {

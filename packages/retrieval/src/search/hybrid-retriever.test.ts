@@ -1,3 +1,6 @@
+import { AutoModelForSequenceClassification, AutoTokenizer } from "@xenova/transformers";
+import { CrossEncoderReranker } from "./reranker";
+import { plannedHybridSearch, QueryPlanner } from "./query-planner";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Chunk } from "../types";
@@ -466,5 +469,88 @@ describe("HybridRetriever", () => {
 
     assert.equal(vectorCalled, false);
     assert.equal(bm25Called, false);
+  });
+});
+
+describe("planned retrieval", () => {
+  it("reranks unique candidates once and applies file limits after expansion", async () => {
+    const original = makeChunk({ id: "original", file: "src/a.ts" });
+    const expanded = makeChunk({ id: "expanded", file: "src/a.ts" });
+    const other = makeChunk({ id: "other", file: "src/b.ts" });
+    const chunks = [original, expanded, other];
+    const searches: string[] = [];
+    const calls: Array<{ query: string; ids: string[] }> = [];
+    const retriever = new HybridRetriever(
+      { search: async () => [] },
+      makeBM25(query => {
+        searches.push(query);
+        const matches = query === "query" ? [original, other] : [expanded, original];
+        return matches.map(chunk => ({ id: chunk.id, score: 1, match: {} }));
+      }),
+      { embedChunks: async () => [] },
+      {
+        loadChunks: async ids => chunks.filter(chunk => ids.includes(chunk.id)),
+        reranker: {
+          rerank: async (query, candidates) => {
+            calls.push({ query, ids: candidates.map(chunk => chunk.id).sort() });
+            return [expanded, original, other].map((chunk, i) => ({ chunk, score: 3 - i, source: "reranker" }));
+          },
+        },
+      },
+    );
+
+    const planner = new QueryPlanner(async () => [" query ", "variant", " variant ", ""]);
+    const results = await plannedHybridSearch(" query ", retriever, planner, {
+      topK: 2,
+      useGraph: false,
+      profile: { maxChunksPerFile: 1 },
+    });
+    assert.deepEqual(searches, ["query", "variant"]);
+    assert.deepEqual(calls, [{ query: "query", ids: ["expanded", "original", "other"] }]);
+    assert.deepEqual(results.map(result => [result.chunk.id, result.rank]), [["expanded", 1], ["other", 2]]);
+  });
+
+  it("keeps fused ranking when reranking fails or yields an invalid score", async () => {
+    const chunk = makeChunk({ id: "candidate" });
+    for (const invalid of [false, true]) {
+      const retriever = new HybridRetriever(
+        { search: async () => [{ chunk, score: 1, source: "vector" }] },
+        makeBM25(() => []),
+        { embedChunks: async () => [[1]] },
+        {
+          reranker: {
+            rerank: async () => {
+              if (!invalid) throw new Error("model offline");
+              return [{ chunk, score: NaN, source: "reranker" }];
+            },
+          },
+        },
+      );
+      const planner = new QueryPlanner(async () => { throw new Error("expansion offline"); });
+      const expected = await retriever.search("original", { useGraph: false, useReranker: false });
+      assert.deepEqual(await plannedHybridSearch("original", retriever, planner, { useGraph: false }), expected);
+      assert.deepEqual(await retriever.search("   "), []);
+    }
+  });
+
+  it("scores both sides of each query and chunk pair", async t => {
+    const chunks = [makeChunk({ id: "low" }), makeChunk({ id: "high" })];
+    const inputs: Array<{ queries: string[]; passages: string[] }> = [];
+    t.mock.method(AutoTokenizer, "from_pretrained", async () => (
+      queries: string[], options: { text_pair: string[] },
+    ) => {
+      inputs.push({ queries, passages: options.text_pair });
+      return { input_ids: [1, 2] };
+    });
+    t.mock.method(AutoModelForSequenceClassification, "from_pretrained", async () => async () => ({
+      logits: { tolist: () => [[-2], [3]] },
+    }));
+
+    const results = await new CrossEncoderReranker().rerank("find", chunks, 2);
+    assert.deepEqual(inputs, [{
+      queries: ["find", "find"],
+      passages: chunks.map(chunk => `${chunk.file} :: ${chunk.symbolPath}\n${chunk.content}`),
+    }]);
+    assert.deepEqual(results.map(result => [result.chunk.id, result.score]), [["high", 1 / (1 + Math.exp(-3))], ["low", 1 / (1 + Math.exp(2))]]);
   });
 });

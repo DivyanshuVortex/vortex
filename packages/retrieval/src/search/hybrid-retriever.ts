@@ -129,17 +129,59 @@ export class HybridRetriever {
     query: string,
     config?: HybridRetrieverConfig
   ): Promise<RetrievalResult[]> {
-    validateConfig(config);
+    return this.searchQueries(query, [query], config);
+  }
 
-    const profile: RetrievalProfile = {
-      ...DEFAULT_RETRIEVAL_PROFILE,
-      ...config?.profile,
-    };
+  public async searchQueries(
+    original: string,
+    queries: readonly string[],
+    config?: HybridRetrieverConfig,
+  ): Promise<RetrievalResult[]> {
+    validateConfig(config);
+    const query = original.trim();
+    const profile: RetrievalProfile = { ...DEFAULT_RETRIEVAL_PROFILE, ...config?.profile };
+    const finalLimit = Math.min(config?.topK ?? profile.finalChunks, profile.finalChunks);
+    if (!query || finalLimit === 0) return [];
+
+    const perQuery = await Promise.all(
+      queries.map(item => this.retrieveCandidates(item.trim(), profile, config))
+    );
+    const merged = new Map<string, RetrievalResult>();
+    for (const results of perQuery) {
+      for (const result of results) {
+        const previous = merged.get(result.chunk.id);
+        if (!previous || result.score > previous.score) merged.set(result.chunk.id, result);
+      }
+    }
+
+    const fused = Array.from(merged.values())
+      .sort((left, right) => right.score - left.score)
+      .slice(0, profile.rerankCandidates);
+    let ranked = fused;
+    if ((config?.useReranker ?? true) && fused.length > 0) {
+      try {
+        const reranker = await this.getReranker();
+        const reranked = await reranker.rerank(query, fused.map(result => result.chunk), fused.length);
+        const remainingIds = new Set(fused.map(result => result.chunk.id));
+        if (reranked.length === fused.length &&
+            reranked.every(result => Number.isFinite(result.score) && remainingIds.delete(result.chunk.id))) {
+          ranked = reranked.map(({ chunk, score }) => ({ chunk, score, source: "hybrid" }));
+        }
+      } catch (error) {
+        if (process.env.DEBUG) console.warn("[HybridRetriever] Reranking failed:", error);
+      }
+    }
+    return this.applyFinalSelection(ranked, profile, finalLimit);
+  }
+
+  private async retrieveCandidates(
+    query: string,
+    profile: RetrievalProfile,
+    config?: HybridRetrieverConfig,
+  ): Promise<RetrievalResult[]> {
     const vectorCandidates = config?.candidatesPerMethod ?? profile.vectorCandidates;
     const bm25Candidates = config?.candidatesPerMethod ?? profile.bm25Candidates;
     const graphCandidates = config?.candidatesPerMethod ?? profile.graphCandidates;
-    const finalLimit = Math.min(config?.topK ?? profile.finalChunks, profile.finalChunks);
-    const useReranker = config?.useReranker ?? true;
     const useGraph = config?.useGraph ?? true;
 
     const rankingOptions: RankingOptions | undefined = config
@@ -173,35 +215,12 @@ export class HybridRetriever {
     }
 
     // Stage 3: Full RRF fusion with graph results
-    const fusedResults = fuseRankedResults(
+    return fuseRankedResults(
       { vector: vectorResults, bm25: bm25Results, graph: graphResults },
       query,
       profile.rerankCandidates,
       rankingOptions
     );
-
-    if (finalLimit === 0) {
-      return [];
-    }
-
-    // Stage 4: Cross-encoder reranking
-    if (useReranker && fusedResults.length > 0) {
-      const reranker = await this.getReranker();
-      const chunksToRerank = fusedResults.map((r) => r.chunk);
-      const reranked = await reranker.rerank(query, chunksToRerank, chunksToRerank.length);
-
-      return this.applyFinalSelection(
-        reranked.map((scored) => ({
-          chunk: scored.chunk,
-          score: scored.score,
-          source: "hybrid" as RetrievalSource,
-        })),
-        profile,
-        finalLimit
-      );
-    }
-
-    return this.applyFinalSelection(fusedResults, profile, finalLimit);
   }
 
   private async getReranker(): Promise<ChunkReranker> {
