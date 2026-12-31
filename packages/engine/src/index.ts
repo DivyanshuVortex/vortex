@@ -1,5 +1,6 @@
 export * from "./indexer";
 export * from "./context/intelligence";
+export * from "./context/evidence";
 export * from "./llm/llm-usage";
 export * from "./llm/llm";
 export * from "./agents/types";

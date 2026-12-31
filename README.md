@@ -184,6 +184,8 @@ pnpm lint
 pnpm test
 ```
 
+For live end-to-end CLI testing with the three-agent T3 Code bridge, see [docs/bridge-testing.md](docs/bridge-testing.md).
+
 ## License
 
 MIT

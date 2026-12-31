@@ -27,6 +27,7 @@ const PROFILE_NUMERIC_FIELDS: readonly (keyof RetrievalProfile)[] = [
   "rerankCandidates",
   "finalChunks",
   "maxChunksPerFile",
+  "maxRerankChunksPerFile",
   "contextTokenBudget",
 ];
 
@@ -154,9 +155,19 @@ export class HybridRetriever {
       }
     }
 
-    const fused = Array.from(merged.values())
-      .sort((left, right) => right.score - left.score)
-      .slice(0, profile.rerankCandidates);
+    const sortedMerged = Array.from(merged.values()).sort((left, right) => right.score - left.score);
+    const maxPerFileBeforeRerank = profile.maxRerankChunksPerFile ?? 6;
+    const fused: RetrievalResult[] = [];
+    if (profile.rerankCandidates > 0 && maxPerFileBeforeRerank > 0) {
+      const rerankFileCounts = new Map<string, number>();
+      for (const candidate of sortedMerged) {
+        if (fused.length >= profile.rerankCandidates) break;
+        const count = rerankFileCounts.get(candidate.chunk.file) ?? 0;
+        if (count >= maxPerFileBeforeRerank) continue;
+        rerankFileCounts.set(candidate.chunk.file, count + 1);
+        fused.push(candidate);
+      }
+    }
     let ranked = fused;
     if ((config?.useReranker ?? true) && fused.length > 0) {
       try {
@@ -184,13 +195,12 @@ export class HybridRetriever {
     const graphCandidates = config?.candidatesPerMethod ?? profile.graphCandidates;
     const useGraph = config?.useGraph ?? true;
 
-    const rankingOptions: RankingOptions | undefined = config
-      ? {
-          rrfK: config.rrfK,
-          sourceWeights: config.sourceWeights,
-          exactSymbolBoost: config.exactSymbolBoost,
-        }
-      : undefined;
+    const rankingOptions: RankingOptions = {
+      rrfK: config?.rrfK,
+      sourceWeights: config?.sourceWeights,
+      exactSymbolBoost: config?.exactSymbolBoost,
+      pathBoost: config?.pathBoost ?? 0.25,
+    };
 
     // Stage 1: Parallel vector + BM25 search
     const [vectorResults, bm25Results] = await Promise.all([

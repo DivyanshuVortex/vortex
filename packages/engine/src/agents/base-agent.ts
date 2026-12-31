@@ -21,6 +21,17 @@ export interface ExtractedToolCall {
   parseError?: string;
 }
 
+interface ObservationItem {
+  index: number;
+  toolName: string;
+  output: string;
+  readPath?: string;
+}
+
+type HistoryEntry =
+  | { kind: "message"; text: string }
+  | { kind: "observations"; items: ObservationItem[] };
+
 /**
  * BaseAgent - Abstract foundation for all Vortex agents.
  *
@@ -83,14 +94,14 @@ export abstract class BaseAgent {
     this.observedRoots.clear();
     this.unobservedEditAttempts = 0;
     const prompt = this.buildPrompt(input);
-    let fullPrompt = `${this.systemPrompt}\n\n${prompt}`;
 
     if (options?.maxSteps !== undefined) {
       this.maxToolIterations = options.maxSteps;
     }
 
     if (this.tools.length > 0 || options?.verifyCommand) {
-      fullPrompt += this.buildToolSection();
+      const toolSection = this.buildToolSection();
+      const fullPrompt = [toolSection, prompt].filter(Boolean).join("\n\n");
       const { rawOutput, runOutcome } = await this.reactLoop(fullPrompt, options);
       const parsed = this.parseOutput(rawOutput);
       return {
@@ -100,7 +111,7 @@ export abstract class BaseAgent {
     }
 
     const signal = options?.deadlineMs === undefined ? undefined : AbortSignal.timeout(options.deadlineMs);
-    const rawOutput = await this.generateWithRetry(fullPrompt, 3, signal);
+    const rawOutput = await this.generateWithRetry(prompt, 3, signal);
     return this.parseOutput(rawOutput);
   }
 
@@ -147,7 +158,7 @@ export abstract class BaseAgent {
     }
   ): Promise<{ rawOutput: string; runOutcome: AgentRunOutcome }> {
     const initialPrompt = prompt;
-    const historyEntries: string[] = [];
+    const historyEntries: HistoryEntry[] = [];
     const maxHistoryChars = options?.maxHistoryChars ?? DEFAULT_MAX_HISTORY_CHARS;
     const deadlineMs = options?.deadlineMs ?? DEFAULT_RUN_DEADLINE_MS;
     const deadlineAt = Date.now() + deadlineMs;
@@ -158,6 +169,7 @@ export abstract class BaseAgent {
 
     let iterations = 0;
     let latestSummary = "";
+    let planNudged = false;
 
     const state: AgentState = options?.initialState
       ? structuredClone(options.initialState)
@@ -219,14 +231,6 @@ export abstract class BaseAgent {
           this.mergeStateUpdate(state, stateUpdateMatch[1]);
         }
 
-        if (state.evidence.confidence === "LOW" && state.plan.steps.length > 0) {
-          historyEntries.push(
-            `[System - Orchestrator Intervention] You attempted to progress to planning but your confidence is LOW. You must gather more evidence before proceeding.`
-          );
-          state.plan.steps = [];
-          continue;
-        }
-
         const toolCalls = this.extractToolCalls(response);
         const hasFinalAnswer = this.hasStandaloneFinalAnswer(response);
 
@@ -249,22 +253,32 @@ export abstract class BaseAgent {
 
           if (state.verdict !== "COMPLETE") {
             if (!response.trim()) {
-              historyEntries.push(`[System] Your response was completely empty. You must emit <state_update> and <tool_calls> or provide FINAL_ANSWER.`);
+              historyEntries.push({
+                kind: "message",
+                text: `[System] Your response was completely empty. You must emit <state_update> and <tool_calls> or provide FINAL_ANSWER.`,
+              });
               continue;
             }
 
             if (response.includes("<think>") && !response.toLowerCase().includes("final") && !response.toLowerCase().includes("answer")) {
-              historyEntries.push(`${response}\n\n[System] You provided a thought block but no tool calls and no FINAL_ANSWER.`);
+              historyEntries.push({
+                kind: "message",
+                text: `${response}\n\n[System] You provided a thought block but no tool calls and no FINAL_ANSWER.`,
+              });
               continue;
             }
 
-            historyEntries.push(`[System] You did not call a tool and did not state FINAL_ANSWER. You must either call tools or explicitly write "FINAL_ANSWER" to complete the task.`);
+            historyEntries.push({
+              kind: "message",
+              text: `[System] You did not call a tool and did not state FINAL_ANSWER. You must either call tools or explicitly write "FINAL_ANSWER" to complete the task.`,
+            });
             continue;
           }
         } else {
           const executed = await this.executeToolCallsOrdered(toolCalls, deadlineController.signal, options);
           state.evidence.filesRead = [...this.observedFiles.keys()];
-          let toolResultsPrompts = "";
+          const observationItems: ObservationItem[] = [];
+          const modifiedInBatch: Array<{ path: string; atIndex: number }> = [];
           let hasError = false;
           let lastErrorMessage = "";
 
@@ -273,6 +287,7 @@ export abstract class BaseAgent {
             const call = toolCalls[i]!;
             const tool = this.tools.find((t) => t.name === call.name);
 
+            let readPath: string | undefined;
             if (item.result.status === "error") {
               hasError = true;
               lastErrorMessage = item.result.output;
@@ -282,20 +297,34 @@ export abstract class BaseAgent {
                 call.name === "file_write" ||
                 call.name === "replace_in_file" ||
                 call.name === "file_edit";
-              if (isEditOrWrite && call.args.path) {
+              if (call.name === "read_file" && call.args.path) {
+                readPath = this.normalizeModifiedPath(tool, call.args.path);
+              } else if (isEditOrWrite && call.args.path) {
                 const modifiedPath = this.normalizeModifiedPath(tool, call.args.path);
+                modifiedInBatch.push({ path: modifiedPath, atIndex: i });
                 if (!state.execution.filesModified.includes(modifiedPath)) {
                   state.execution.filesModified.push(modifiedPath);
                 }
+                this.markStepsForPath(state, modifiedPath);
               } else if (call.name === "shell_execute" && call.args.command) {
                 state.execution.commandsRun.push(call.args.command);
               }
             }
-            toolResultsPrompts += `\n\n[${i + 1}] ${item.name} →\n<result>\n${item.result.output}\n</result>`;
+            observationItems.push({
+              index: i + 1,
+              toolName: item.name,
+              output: item.result.output,
+              ...(readPath ? { readPath } : {}),
+            });
           }
 
           if (deadlineController.signal.aborted || Date.now() >= deadlineAt) {
             return makeIncomplete(`Agent run exceeded deadline of ${deadlineMs}ms.`);
+          }
+
+          for (const mod of modifiedInBatch) {
+            this.compactSupersededReads(historyEntries, mod.path);
+            this.compactSupersededObservationItems(observationItems, mod.path, mod.atIndex);
           }
 
           if (hasError) {
@@ -315,7 +344,7 @@ export abstract class BaseAgent {
             }
           }
 
-          historyEntries.push(`OBSERVATIONS (${toolCalls.length} results):${toolResultsPrompts}`);
+          historyEntries.push({ kind: "observations", items: observationItems });
 
           if (state.verdict === "INCOMPLETE") {
             return {
@@ -331,6 +360,17 @@ export abstract class BaseAgent {
         }
 
         if (state.verdict === "COMPLETE") {
+          const remainingSteps = state.plan.steps.filter((step) => !state.plan.completedSteps.includes(step));
+          if (remainingSteps.length > 0 && !planNudged && iterations < this.maxToolIterations) {
+            planNudged = true;
+            state.verdict = "IN_PROGRESS";
+            historyEntries.push({
+              kind: "message",
+              text: `[System - Orchestrator Intervention] Explicit plan steps remain uncompleted (${remainingSteps.join("; ")}). Complete any remaining work or emit <step_completed> before providing FINAL_ANSWER.`,
+            });
+            continue;
+          }
+
           if (options?.verifyCommand) {
             const cmd = typeof options.verifyCommand === "string" ? options.verifyCommand : "npm run build";
             const remainingMs = Math.max(1, deadlineAt - Date.now());
@@ -378,9 +418,10 @@ export abstract class BaseAgent {
 
             state.verification.failed.push(cmd);
             state.verdict = "IN_PROGRESS";
-            historyEntries.push(
-              `[System - Orchestrator Intervention] Verification FAILED for \`${cmd}\`. You must fix these errors before the task can be marked as complete.\nOutput:\n${verifyOutput}`
-            );
+            historyEntries.push({
+              kind: "message",
+              text: `[System - Orchestrator Intervention] Verification FAILED for \`${cmd}\`. You must fix these errors before the task can be marked as complete.\nOutput:\n${verifyOutput}`,
+            });
 
             if (iterations >= this.maxToolIterations) {
               return makeIncomplete(`Required verification did not pass for \`${cmd}\`.`);
@@ -416,20 +457,53 @@ export abstract class BaseAgent {
     }
   }
 
-  private buildBoundedPrompt(initialPrompt: string, historyEntries: string[], maxHistoryChars: number): string {
+  private compactSupersededObservationItems(
+    items: ObservationItem[],
+    modifiedPath: string,
+    beforeExclusiveIndex = items.length
+  ): void {
+    for (let i = 0; i < beforeExclusiveIndex; i++) {
+      const item = items[i]!;
+      if (item.readPath === modifiedPath) {
+        item.output = `[Compacted stale read_file output for ${modifiedPath} after edit]`;
+        item.readPath = undefined;
+      }
+    }
+  }
+
+  private compactSupersededReads(historyEntries: HistoryEntry[], modifiedPath: string): void {
+    for (const entry of historyEntries) {
+      if (entry.kind === "observations") {
+        this.compactSupersededObservationItems(entry.items, modifiedPath);
+      }
+    }
+  }
+
+  private renderHistoryEntry(entry: HistoryEntry): string {
+    if (entry.kind === "message") {
+      return entry.text;
+    }
+    const renderedItems = entry.items
+      .map((item) => `\n\n[${item.index}] ${item.toolName} →\n<result>\n${item.output}\n</result>`)
+      .join("");
+    return `OBSERVATIONS (${entry.items.length} results):${renderedItems}`;
+  }
+
+  private buildBoundedPrompt(initialPrompt: string, historyEntries: HistoryEntry[], maxHistoryChars: number): string {
     if (historyEntries.length === 0) {
       return initialPrompt;
     }
 
-    const totalChars = historyEntries.reduce((sum, entry) => sum + entry.length + 2, 0);
+    const renderedEntries = historyEntries.map((entry) => this.renderHistoryEntry(entry));
+    const totalChars = renderedEntries.reduce((sum, entry) => sum + entry.length + 2, 0);
     if (totalChars <= maxHistoryChars) {
-      return `${initialPrompt}\n\n${historyEntries.join("\n\n")}`;
+      return `${initialPrompt}\n\n${renderedEntries.join("\n\n")}`;
     }
 
     const kept: string[] = [];
     let usedChars = 0;
-    for (let i = historyEntries.length - 1; i >= 0; i--) {
-      const entry = historyEntries[i]!;
+    for (let i = renderedEntries.length - 1; i >= 0; i--) {
+      const entry = renderedEntries[i]!;
       const cost = entry.length + 2;
       if (kept.length === 0 && cost > maxHistoryChars) {
         kept.unshift(entry.slice(-maxHistoryChars));
@@ -572,6 +646,42 @@ export abstract class BaseAgent {
     await Promise.all(workers);
   }
 
+  private markPlanStepCompleted(state: AgentState, rawStep: string): void {
+    const trimmed = rawStep.trim();
+    if (!trimmed) return;
+
+    let resolvedStep = trimmed;
+    if (/^\d+$/.test(trimmed)) {
+      const index = Number(trimmed) - 1;
+      const matched = state.plan.steps[index];
+      if (matched) {
+        resolvedStep = matched;
+      }
+    }
+
+    if (!state.plan.completedSteps.includes(resolvedStep)) {
+      state.plan.completedSteps.push(resolvedStep);
+    }
+
+    if (state.plan.steps.length > 0) {
+      const firstRemaining = state.plan.steps.findIndex((step) => !state.plan.completedSteps.includes(step));
+      state.plan.currentStepIndex = firstRemaining === -1 ? state.plan.steps.length : firstRemaining;
+    } else {
+      state.plan.currentStepIndex = state.plan.completedSteps.length;
+    }
+  }
+
+  private markStepsForPath(state: AgentState, normalizedPath: string): void {
+    if (!normalizedPath || state.plan.steps.length === 0) return;
+    const escaped = normalizedPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pathPattern = new RegExp(`(?:^|[\\s\`'"(/])${escaped}(?:$|[\\s\`'"),:])`);
+    for (const step of state.plan.steps) {
+      if (pathPattern.test(step)) {
+        this.markPlanStepCompleted(state, step);
+      }
+    }
+  }
+
   private mergeStateUpdate(state: AgentState, xml: string) {
     const evidenceAddedMatches = xml.match(/<evidence_added>([\s\S]*?)<\/evidence_added>/gi);
     if (evidenceAddedMatches) {
@@ -592,11 +702,9 @@ export abstract class BaseAgent {
       state.evidence.confidence = confidenceMatch[1].toUpperCase() as any;
     }
 
-    const stepCompletedMatch = xml.match(/<step_completed>(.*?)<\/step_completed>/i);
-    if (stepCompletedMatch && stepCompletedMatch[1]) {
-      if (!state.plan.completedSteps.includes(stepCompletedMatch[1].trim())) {
-        state.plan.completedSteps.push(stepCompletedMatch[1].trim());
-        state.plan.currentStepIndex++;
+    for (const stepCompletedMatch of xml.matchAll(/<step_completed>([\s\S]*?)<\/step_completed>/gi)) {
+      if (stepCompletedMatch[1]) {
+        this.markPlanStepCompleted(state, stepCompletedMatch[1]);
       }
     }
 
@@ -892,7 +1000,7 @@ export abstract class BaseAgent {
       .map((tool) => `- **${tool.name}**: ${tool.description}`)
       .join("\n");
 
-    return "\n\n## Available Tools\n" + Prompts.baseAgentTools(toolDescriptions);
+    return "## Available Tools\n" + Prompts.baseAgentTools(toolDescriptions);
   }
 
   protected async generateWithRetry(prompt: string, retries = 3, signal?: AbortSignal): Promise<string> {
@@ -901,6 +1009,7 @@ export abstract class BaseAgent {
       label: this.name,
       rootDir: this.rootDir,
       signal,
+      systemPrompt: this.systemPrompt,
     });
   }
 

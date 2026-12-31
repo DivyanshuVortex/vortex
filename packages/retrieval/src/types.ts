@@ -133,6 +133,7 @@ export interface RetrievalProfile {
   rerankCandidates: number;
   finalChunks: number;
   maxChunksPerFile: number;
+  maxRerankChunksPerFile?: number;
   contextTokenBudget: number;
 }
 
@@ -143,5 +144,6 @@ export const DEFAULT_RETRIEVAL_PROFILE: RetrievalProfile = {
   rerankCandidates: 50,
   finalChunks: 20,
   maxChunksPerFile: 3,
+  maxRerankChunksPerFile: 6,
   contextTokenBudget: 12000,
 };

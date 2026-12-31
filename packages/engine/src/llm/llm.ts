@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { abortable } from "../abortable";
 import { LLMCacheManager } from "./cache";
 import { recordLLMCall, recordLLMCacheHit } from "./llm-usage";
+import { isManualLLMMode, runManualLLMRelay } from "./manual-relay";
 
 export interface GenerateOptions {
   retries?: number;
@@ -12,6 +13,8 @@ export interface GenerateOptions {
   signal?: AbortSignal;
   /** Label for log messages (e.g., agent name) */
   label?: string;
+  /** Optional system instructions sent natively when supported by the provider */
+  systemPrompt?: string;
   cache?: {
     enabled: boolean;
     commitHash?: string;
@@ -60,6 +63,9 @@ const getApiKeys = (prefix: string): string[] => {
 };
 
 export function hasAnyLLMApiKey(explicitGeminiKey?: string): boolean {
+  if (isManualLLMMode()) {
+    return true;
+  }
   if (explicitGeminiKey || getApiKeys("GEMINI_API_KEY").length > 0) {
     return true;
   }
@@ -67,6 +73,9 @@ export function hasAnyLLMApiKey(explicitGeminiKey?: string): boolean {
 }
 
 export function createGeminiClient(apiKey?: string): GoogleGenAI | null {
+  if (isManualLLMMode()) {
+    return null;
+  }
   const key = apiKey || getApiKeys("GEMINI_API_KEY")[0];
   if (!key) {
     if (!hasAnyLLMApiKey(apiKey)) {
@@ -118,12 +127,15 @@ export async function generateWithRetry(
   const label = options?.label ?? "API";
   const useCache = options?.cache?.enabled && process.env.VORTEX_DISABLE_CACHE !== "true";
 
+  const manualMode = isManualLLMMode();
   const priorityString = process.env.VORTEX_MODEL_PRIORITY;
-  const models = priorityString
-    ? priorityString.split(",").map((s) => s.trim()).filter(Boolean)
-    : [...DEFAULT_MODEL_PRIORITY];
+  const models = manualMode
+    ? ["manual"]
+    : priorityString
+      ? priorityString.split(",").map((s) => s.trim()).filter(Boolean)
+      : [...DEFAULT_MODEL_PRIORITY];
 
-  const workingModel = await LLMCacheManager.getWorkingModel(root);
+  const workingModel = manualMode ? null : await LLMCacheManager.getWorkingModel(root);
   if (workingModel && models.includes(workingModel)) {
     models.splice(models.indexOf(workingModel), 1);
     models.unshift(workingModel);
@@ -133,9 +145,10 @@ export async function generateWithRetry(
 
   for (const model of models) {
     signal?.throwIfAborted();
-    const isGemini = model.toLowerCase().startsWith("gemini");
-    const isOpenRouter = model.includes("/");
-    const provider = isGemini ? "gemini" : isOpenRouter ? "openrouter" : "groq";
+    const isManual = model === "manual";
+    const isGemini = !isManual && model.toLowerCase().startsWith("gemini");
+    const isOpenRouter = !isManual && model.includes("/");
+    const provider = isManual ? "manual" : isGemini ? "gemini" : isOpenRouter ? "openrouter" : "groq";
 
     const geminiKeys = isGemini ? getApiKeys("GEMINI_API_KEY") : [];
     if (isGemini && !client && geminiKeys.length === 0) {
@@ -143,10 +156,11 @@ export async function generateWithRetry(
     }
 
     let cacheInfo: ReturnType<typeof LLMCacheManager.generateCacheKey> | null = null;
-    if (useCache) {
+    if (useCache && !isManual) {
       cacheInfo = LLMCacheManager.generateCacheKey({
         provider,
         model,
+        systemPrompt: options?.systemPrompt,
         userPrompt: prompt,
         commitHash: options?.cache?.commitHash,
         retrievalContextHash: options?.cache?.retrievalContextHash,
@@ -170,7 +184,15 @@ export async function generateWithRetry(
       const timeoutId = setTimeout(() => controller.abort(new Error("API Request Timeout")), REQUEST_TIMEOUT_MS);
 
       try {
-        if (isGemini) {
+        const systemPrompt = options?.systemPrompt?.trim();
+        const chatMessages = [
+          ...(systemPrompt ? [{ role: "system" as const, content: systemPrompt }] : []),
+          { role: "user" as const, content: prompt },
+        ];
+
+        if (isManual) {
+          responseText = await runManualLLMRelay({ label, systemPrompt, prompt }, requestSignal);
+        } else if (isGemini) {
           const keyToUse = geminiKeys.length > 0 ? geminiKeys[i % geminiKeys.length] : undefined;
           const currentClient = (i > 0 && keyToUse) || !client ? new GoogleGenAI({ apiKey: keyToUse }) : client;
 
@@ -178,7 +200,10 @@ export async function generateWithRetry(
             currentClient.models.generateContent({
               model,
               contents: prompt,
-              config: { abortSignal: requestSignal },
+              config: {
+                abortSignal: requestSignal,
+                ...(systemPrompt ? { systemInstruction: systemPrompt } : {}),
+              },
             })
           );
           responseText = response.text || "";
@@ -197,7 +222,7 @@ export async function generateWithRetry(
               {
                 model,
                 max_tokens: 4096,
-                messages: [{ role: "user", content: prompt }],
+                messages: chatMessages,
               },
               { signal: requestSignal }
             )
@@ -218,7 +243,7 @@ export async function generateWithRetry(
               {
                 model,
                 max_tokens: 6000,
-                messages: [{ role: "user", content: prompt }],
+                messages: chatMessages,
               },
               { signal: requestSignal }
             )

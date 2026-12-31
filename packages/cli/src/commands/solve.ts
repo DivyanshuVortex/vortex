@@ -19,6 +19,7 @@ import {
   AgentContextChunk,
   IntelligenceAgent,
   Indexer,
+  dedupeContextChunks,
   formatLLMUsage,
   discoverRepoConventions
 } from "@vortex/engine";
@@ -117,16 +118,25 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     let planSummary = "task";
     let stepCount = 0;
     let executionPlan = "";
+    let planSteps: string[] = [];
     let filesToRead: string[] = [];
     try {
       const parsedPlan = JSON.parse(executionPlanStr);
       planSummary = parsedPlan.summary || planSummary;
-      stepCount = parsedPlan.steps ? parsedPlan.steps.length : 0;
-      executionPlan = parsedPlan.steps ? parsedPlan.steps.map((s: any, i: number) => {
-        if (typeof s === 'string') return `${i + 1}. ${s}`;
-        const desc = s.description ? s.description.replace(/\n/g, '\n   ') : '';
-        return `${i + 1}. [${(s.action || 'MODIFY').toUpperCase()}] ${s.file || 'General'}\n   ${desc}`;
-      }).join("\n\n") : executionPlanStr;
+      if (Array.isArray(parsedPlan.steps)) {
+        stepCount = parsedPlan.steps.length;
+        planSteps = parsedPlan.steps.map((s: any, i: number) => {
+          if (typeof s === "string") return `${i + 1}. ${s}`;
+          return `${i + 1}. [${(s.action || "MODIFY").toUpperCase()}] ${s.file || "General"}`;
+        });
+        executionPlan = parsedPlan.steps.map((s: any, i: number) => {
+          if (typeof s === "string") return `${i + 1}. ${s}`;
+          const desc = s.description ? s.description.replace(/\n/g, "\n   ") : "";
+          return `${i + 1}. [${(s.action || "MODIFY").toUpperCase()}] ${s.file || "General"}\n   ${desc}`;
+        }).join("\n\n");
+      } else {
+        executionPlan = executionPlanStr;
+      }
       filesToRead = parsedPlan.filesToRead || [];
     } catch {
       executionPlan = executionPlanStr;
@@ -141,6 +151,9 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
           (options.contextChunks ??= []).push({ file, symbolPath: "file", content: result.output, kind: "file" });
         }
       }
+    }
+    if (options.contextChunks && options.contextChunks.length > 0) {
+      options.contextChunks = dedupeContextChunks(options.contextChunks, rootPath);
     }
 
     spinner.stopAndPersist({ symbol: chalk.green('✔'), text: `Plan ready  ·  ${planSummary}  (${stepCount} steps)\n` });
@@ -212,7 +225,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
 
     const initialState = {
       evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: 'LOW' as any },
-      plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+      plan: { steps: planSteps, currentStepIndex: 0, completedSteps: [] },
       execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
       verification: { contractItems: [], passed: [], failed: [] },
       verdict: 'IN_PROGRESS' as any

@@ -7,12 +7,14 @@ export interface RankingOptions {
   rrfK?: number;
   sourceWeights?: Partial<Record<FusionSource, number>>;
   exactSymbolBoost?: number;
+  pathBoost?: number;
 }
 
 export interface ResolvedRankingOptions {
   rrfK: number;
   sourceWeights: Record<FusionSource, number>;
   exactSymbolBoost: number;
+  pathBoost?: number;
 }
 
 const FUSION_SOURCES: readonly FusionSource[] = ["vector", "bm25", "graph"];
@@ -20,6 +22,7 @@ const FUSION_SOURCES: readonly FusionSource[] = ["vector", "bm25", "graph"];
 const DEFAULT_RRF_K = 60;
 const DEFAULT_SOURCE_WEIGHT = 1;
 const DEFAULT_EXACT_SYMBOL_BOOST = 0.5;
+const DEFAULT_PATH_BOOST = 0;
 
 const DEFINITION_CHUNK_KINDS: ReadonlySet<ChunkKind> = new Set<ChunkKind>([
   "function",
@@ -52,6 +55,12 @@ export function validateRankingOptions(
     options?.exactSymbolBoost ?? DEFAULT_EXACT_SYMBOL_BOOST;
   assertFiniteNonNegative(exactSymbolBoost, "exactSymbolBoost");
 
+  let pathBoost: number | undefined;
+  if (options?.pathBoost !== undefined) {
+    assertFiniteNonNegative(options.pathBoost, "pathBoost");
+    pathBoost = options.pathBoost;
+  }
+
   const sourceWeights: Record<FusionSource, number> = {
     vector: DEFAULT_SOURCE_WEIGHT,
     bm25: DEFAULT_SOURCE_WEIGHT,
@@ -75,7 +84,59 @@ export function validateRankingOptions(
     rrfK,
     sourceWeights,
     exactSymbolBoost,
+    ...(pathBoost !== undefined ? { pathBoost } : {}),
   };
+}
+
+function tokenizeStem(text: string): string[] {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3);
+}
+
+function extractPathQueryTokens(query: string): Set<string> {
+  const tokens = new Set(tokenizeStem(query));
+  if ((tokens.has("front") && tokens.has("page")) || tokens.has("frontpage") || tokens.has("landing") || tokens.has("homepage")) {
+    tokens.add("home");
+    tokens.add("landing");
+    tokens.add("pages");
+  }
+  return tokens;
+}
+
+function computePathMatchFactor(filePath: string, queryTokens: ReadonlySet<string>): number {
+  if (queryTokens.size === 0) return 0;
+  const segments = filePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (segments.length === 0) return 0;
+
+  const fileName = segments[segments.length - 1]!;
+  const dotIdx = fileName.lastIndexOf(".");
+  const baseName = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const baseTokens = tokenizeStem(baseName);
+  const dirTokens = segments.slice(0, -1).flatMap((segment) => tokenizeStem(segment));
+
+  let matchedBase = false;
+  for (const token of baseTokens) {
+    if (queryTokens.has(token)) {
+      matchedBase = true;
+      break;
+    }
+  }
+
+  let matchedDir = false;
+  for (const token of dirTokens) {
+    if (queryTokens.has(token)) {
+      matchedDir = true;
+      break;
+    }
+  }
+
+  if (matchedBase && matchedDir) return 1;
+  if (matchedBase) return 0.85;
+  if (matchedDir) return 0.3;
+  return 0;
 }
 
 /**
@@ -139,8 +200,11 @@ export function fuseRankedResults(
     }
   }
 
+  const effectivePathBoost = resolved.pathBoost ?? DEFAULT_PATH_BOOST;
   const querySymbols =
     resolved.exactSymbolBoost > 0 ? extractQuerySymbols(query) : new Set<string>();
+  const pathQueryTokens =
+    effectivePathBoost > 0 ? extractPathQueryTokens(query) : new Set<string>();
 
   const candidates = Array.from(fusedById.values()).map(({ chunk, score }) => {
     const shouldBoost =
@@ -148,9 +212,17 @@ export function fuseRankedResults(
       DEFINITION_CHUNK_KINDS.has(chunk.kind) &&
       (querySymbols.has(chunk.name) || querySymbols.has(chunk.symbolPath));
 
+    let finalScore = shouldBoost ? score * (1 + resolved.exactSymbolBoost) : score;
+    if (effectivePathBoost > 0) {
+      const pathFactor = computePathMatchFactor(chunk.file, pathQueryTokens);
+      if (pathFactor > 0) {
+        finalScore *= 1 + effectivePathBoost * pathFactor;
+      }
+    }
+
     return {
       chunk,
-      score: shouldBoost ? score * (1 + resolved.exactSymbolBoost) : score,
+      score: finalScore,
     };
   });
 

@@ -553,4 +553,65 @@ describe("planned retrieval", () => {
     }]);
     assert.deepEqual(results.map(result => [result.chunk.id, result.score]), [["high", 1 / (1 + Math.exp(-3))], ["low", 1 / (1 + Math.exp(2))]]);
   });
+
+  it("diversifies candidates per file before reranking so one file cannot crowd out rerankCandidates", async () => {
+    const cssChunks = Array.from({ length: 6 }, (_, i) =>
+      makeChunk({ id: `css-${i}`, file: "Client/src/index.css", symbolPath: `index.css:w${i}` })
+    );
+    const homeChunk = makeChunk({ id: "home", file: "Client/src/pages/Home.tsx", symbolPath: "Home" });
+    const rerankedIds: string[] = [];
+
+    const retriever = new HybridRetriever(
+      {
+        search: async () => [
+          ...cssChunks.map((chunk, i) => ({ chunk, score: 0.99 - i * 0.01, source: "vector" as const })),
+          { chunk: homeChunk, score: 0.5, source: "vector" as const },
+        ],
+      },
+      makeBM25(() => []),
+      { embedChunks: async () => [[1]] },
+      {
+        reranker: {
+          rerank: async (_q, chunks) => {
+            rerankedIds.push(...chunks.map((c) => c.id));
+            return chunks.map((chunk, i) => ({ chunk, score: chunks.length - i, source: "reranker" as const }));
+          },
+        },
+      }
+    );
+
+    const results = await retriever.search("update home styles", {
+      useGraph: false,
+      profile: { rerankCandidates: 4, maxRerankChunksPerFile: 2, maxChunksPerFile: 2, finalChunks: 4 },
+    });
+
+    assert.equal(rerankedIds.filter((id) => id.startsWith("css-")).length, 2);
+    assert.ok(rerankedIds.includes("home"));
+    assert.ok(results.some((r) => r.chunk.id === "home"));
+  });
+
+  it("boosts matching page/entry paths such as front_page -> Home.tsx", async () => {
+    const signin = makeChunk({ id: "signin", file: "Client/src/pages/Signin.tsx", symbolPath: "Signin" });
+    const indexCss = makeChunk({ id: "css", file: "Client/src/index.css", symbolPath: "index.css:w0" });
+    const home = makeChunk({ id: "home", file: "Client/src/pages/Home.tsx", symbolPath: "Home" });
+
+    const retriever = new HybridRetriever(
+      {
+        search: async () => [
+          { chunk: indexCss, score: 0.95, source: "vector" as const },
+          { chunk: signin, score: 0.92, source: "vector" as const },
+          { chunk: home, score: 0.85, source: "vector" as const },
+        ],
+      },
+      makeBM25(() => []),
+      { embedChunks: async () => [[1]] },
+    );
+
+    const results = await retriever.search("Convert the front_page in hindi", {
+      useGraph: false,
+      useReranker: false,
+    });
+
+    assert.equal(results[0]!.chunk.id, "home");
+  });
 });

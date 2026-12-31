@@ -7,6 +7,7 @@ import { BaseAgent, ExtractedToolCall } from "./base-agent";
 import { AgentInput, AgentOutput } from "./types";
 import { AgentTool, ToolExecutionResult } from "../tools/tool-types";
 import { FileReadTool } from "../tools/file-read-tool";
+import { FileEditTool } from "../tools/file-edit-tool";
 
 class TestAgent extends BaseAgent {
   readonly name = "TestAgent";
@@ -14,8 +15,8 @@ class TestAgent extends BaseAgent {
   public promptsReceived: string[] = [];
   private responses: string[];
 
-  constructor(responses: string[] = [], apiKey: string | undefined = "test-gemini-key") {
-    super(apiKey);
+  constructor(responses: string[] = [], apiKey: string | undefined = "test-gemini-key", rootDir?: string) {
+    super(apiKey, rootDir);
     this.responses = [...responses];
   }
 
@@ -662,4 +663,77 @@ test("extractToolCalls preserves leading indentation in target and replacement w
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.args.target, "    const x = 1;\n    const y = 2;");
   assert.equal(calls[0]!.args.replacement, "    const x = 10;\n      const y = 20;");
+});
+
+test("reactLoop compacts earlier read_file observations after a successful file mutation", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vortex-compact-reads-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src/a.ts"), "export const oldA = 'OLD_CONTENT_MARKER';\n");
+  fs.writeFileSync(path.join(dir, "src/b.ts"), "export const keepB = 'KEEP_B_MARKER';\n");
+
+  const agent = new TestAgent([
+    `<tool_call><name>read_file</name><path>src/a.ts</path></tool_call><tool_call><name>read_file</name><path>src/b.ts</path></tool_call>`,
+    `<tool_call><name>replace_in_file</name><path>src/a.ts</path><target>OLD_CONTENT_MARKER</target><replacement>NEW_CONTENT_MARKER</replacement></tool_call>`,
+    "FINAL_ANSWER: done",
+  ], "test-gemini-key", dir);
+  agent.registerTools([
+    new FileReadTool(dir),
+    new FileEditTool(dir, undefined, undefined, undefined, async () => true),
+  ]);
+
+  const res = await agent.run({ diff: "update a.ts", contextChunks: [] });
+  assert.equal(res.runOutcome?.status, "COMPLETE");
+  assert.equal(agent.promptsReceived.length, 3);
+
+  const turn3Prompt = agent.promptsReceived[2]!;
+  assert.ok(!turn3Prompt.includes("OLD_CONTENT_MARKER"));
+  assert.match(turn3Prompt, /\[Compacted stale read_file output for src\/a\.ts after edit\]/);
+  assert.ok(turn3Prompt.includes("KEEP_B_MARKER"));
+  assert.deepEqual(res.runOutcome?.state.evidence.filesRead, ["src/a.ts", "src/b.ts"]);
+});
+
+test("BaseAgent tracks completed plan steps and nudges once if explicit plan steps remain uncompleted on FINAL_ANSWER", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vortex-plan-steps-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src/a.ts"), "export const a = 1;\n");
+  fs.writeFileSync(path.join(dir, "src/b.ts"), "export const b = 1;\n");
+
+  const agent = new TestAgent([
+    `<tool_call><name>read_file</name><path>src/a.ts</path></tool_call><tool_call><name>read_file</name><path>src/b.ts</path></tool_call>`,
+    `<tool_call><name>replace_in_file</name><path>src/a.ts</path><target>a = 1</target><replacement>a = 2</replacement></tool_call>`,
+    `FINAL_ANSWER: finished a only`,
+    `<state_update><step_completed>2. [MODIFY] src/b.ts</step_completed></state_update><tool_call><name>replace_in_file</name><path>src/b.ts</path><target>b = 1</target><replacement>b = 2</replacement></tool_call>`,
+    `FINAL_ANSWER: completed both steps`,
+  ], "test-gemini-key", dir);
+  agent.registerTools([
+    new FileReadTool(dir),
+    new FileEditTool(dir, undefined, undefined, undefined, async () => true),
+  ]);
+
+  const res = await agent.run(
+    { diff: "update a and b", contextChunks: [] },
+    {
+      maxSteps: 6,
+      initialState: {
+        evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "LOW" },
+        plan: { steps: ["1. [MODIFY] src/a.ts", "2. [MODIFY] src/b.ts"], currentStepIndex: 0, completedSteps: [] },
+        execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+        verification: { contractItems: [], passed: [], failed: [] },
+        verdict: "IN_PROGRESS",
+      },
+    }
+  );
+
+  assert.equal(res.runOutcome?.status, "COMPLETE");
+  assert.equal(res.runOutcome?.iterations, 5);
+  assert.match(agent.promptsReceived[3]!, /uncompleted.*2\. \[MODIFY\] src\/b\.ts/i);
+  assert.deepEqual(res.runOutcome?.state.plan.completedSteps, [
+    "1. [MODIFY] src/a.ts",
+    "2. [MODIFY] src/b.ts",
+  ]);
+  assert.equal(res.runOutcome?.state.plan.currentStepIndex, 2);
 });

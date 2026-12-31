@@ -408,4 +408,19 @@ describe("fuseRankedResults", () => {
       /limit/,
     );
   });
+
+  it("applies pathBoost when query tokens or UI entry aliases match chunk file paths", () => {
+    const lists = emptyLists();
+    lists.vector = [
+      makeScored("css", "vector", 0.95, { file: "Client/src/index.css", symbolPath: "index.css:w0" }),
+      makeScored("signin", "vector", 0.92, { file: "Client/src/pages/Signin.tsx", symbolPath: "Signin" }),
+      makeScored("home", "vector", 0.88, { file: "Client/src/pages/Home.tsx", symbolPath: "Home" }),
+    ];
+
+    const results = fuseRankedResults(lists, "Convert the front_page in hindi", 10, {
+      pathBoost: 0.4,
+    });
+
+    assert.equal(results[0]!.chunk.id, "home");
+  });
 });

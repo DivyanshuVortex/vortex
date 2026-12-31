@@ -36,17 +36,18 @@ export class SynthesizerAgent extends BaseAgent {
       deadlineMs?: number;
     }
   ): Promise<AgentOutput & SynthesisOutput> {
-    const fullPrompt = `${this.systemPrompt}\n\n${this.buildPrompt(input)}`;
+    const userPrompt = this.buildPrompt(input);
     const signal = options?.deadlineMs === undefined ? undefined : AbortSignal.timeout(options.deadlineMs);
     const data = await generateStructured<SynthesisOutput>(
       this.client,
-      fullPrompt,
+      userPrompt,
       SynthesisOutputSchema,
       {
         label: this.name,
         maxValidationRetries: 3,
         rootDir: this.agentRootDir,
         signal,
+        systemPrompt: this.systemPrompt,
       }
     );
 
