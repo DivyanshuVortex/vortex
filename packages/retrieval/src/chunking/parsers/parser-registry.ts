@@ -1,5 +1,5 @@
 import * as path from "path";
-import { Chunk } from "../chunker";
+import type { Chunk } from "../../types";
 import { TypeScriptParser } from "./typescript-parser";
 import { createTreeSitterParsers } from "./tree-sitter-parser";
 import { FallbackParser } from "./fallback-parser";
@@ -112,14 +112,8 @@ export function getParserRegistry(): ParserRegistry {
 
   _registry.register(new TypeScriptParser());
 
-  // Register tree-sitter parsers for other languages
-  try {
-    const treeSitterParsers = createTreeSitterParsers();
-    for (const parser of treeSitterParsers) {
-      _registry.register(parser);
-    }
-  } catch (err) {
-    console.warn("[ParserRegistry] tree-sitter not available, non-TS languages will use fallback parser:", (err as Error).message);
+  for (const parser of createTreeSitterParsers()) {
+    _registry.register(parser);
   }
 
   // Register fallback parser

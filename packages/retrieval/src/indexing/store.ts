@@ -1,7 +1,7 @@
 import { prisma, type PrismaClient } from "@vortex/db";
 import { dbChunkToChunk } from "./chunk-mapper";
-import { Chunk, ChunkKind } from "./chunker";
-import { RetrievalResult } from "./types";
+import type { Chunk, ChunkKind } from "../types";
+import { RetrievalResult } from "../types";
 import * as path from "path";
 import * as fs from "fs";
 import { parseStoredEmbedding, serializeEmbedding } from "./embedding-format";

@@ -1,7 +1,7 @@
 import * as path from "path";
 import * as fs from "fs";
 import ignore, { Ignore } from "ignore";
-import { FileClassification, FileCategory, IndexStrategy } from "./types";
+import { FileClassification, FileCategory, IndexStrategy } from "../types";
 
 // ─────────────────────────────────────────────
 // Extension → Category mapping

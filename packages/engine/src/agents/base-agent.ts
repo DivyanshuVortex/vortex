@@ -1,3 +1,4 @@
+import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -5,7 +6,7 @@ import { WorkspaceAccess } from "../tools/workspace-access";
 import { GoogleGenAI } from "@google/genai";
 import { AgentInput, AgentOutput, AgentState } from "./types";
 import { AgentTool, ToolExecutionResult } from "../tools/tool-types";
-import { createGeminiClient, generateWithRetry as sharedGenerateWithRetry } from "../llm";
+import { createGeminiClient, generateWithRetry as sharedGenerateWithRetry } from "../llm/llm";
 import { Prompts } from "@vortex/shared";
 
 const DEFAULT_MAX_HISTORY_CHARS = 60_000;
@@ -234,7 +235,6 @@ export abstract class BaseAgent {
             let verifySuccess = false;
             let verifyOutput = "";
             try {
-              const { execSync } = require("child_process");
               const env = { ...process.env };
               delete env.NODE_ENV;
               verifyOutput = execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], env });

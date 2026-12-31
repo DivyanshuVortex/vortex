@@ -1,6 +1,6 @@
-import type { BM25Index, BM25SearchResult } from "./bm25";
+import type { BM25Index, BM25SearchResult } from "../indexing/bm25";
 import type { HybridRetriever } from "./hybrid-retriever";
-import type { HybridRetrieverConfig, RetrievalResult } from "./types";
+import type { HybridRetrieverConfig, RetrievalResult } from "../types";
 
 export interface EvaluationQuery {
   id: string;

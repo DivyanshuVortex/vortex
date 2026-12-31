@@ -2,7 +2,8 @@ import ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
 import crypto from "crypto";
-import { Chunk, ChunkKind, createChunkId } from "../chunker";
+import type { Chunk, ChunkKind } from "../../types";
+import { createChunkId } from "../chunk-identity";
 import { LanguageParser } from "./parser-registry";
 
 const COMMON_BUILTINS = new Set([

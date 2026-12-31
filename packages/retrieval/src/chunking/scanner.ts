@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { classifyFile, loadIgnoreRules } from "./classifier";
-import { FileClassification } from "./types";
+import { FileClassification } from "../types";
 
 /**
  * Result from the file scanner including classification.

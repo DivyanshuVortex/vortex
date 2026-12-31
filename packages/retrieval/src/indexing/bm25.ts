@@ -1,5 +1,5 @@
 import MiniSearch from "minisearch";
-import { Chunk } from "./chunker";
+import type { Chunk } from "../types";
 
 /**
  * BM25-based keyword search index using MiniSearch.

@@ -1,4 +1,4 @@
-import { Chunk } from "./chunker";
+import type { Chunk } from "../types";
 import { pipeline, env, FeatureExtractionPipeline, AutoTokenizer, PreTrainedTokenizer } from '@xenova/transformers';
 
 // Configure transformers to only cache models locally and suppress unnecessary warnings

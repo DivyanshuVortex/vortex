@@ -1,5 +1,5 @@
-import type { Chunk } from "./chunker";
-import type { RetrievalResult, ScoredChunk } from "./types";
+import type { Chunk } from "../types";
+import type { RetrievalResult, ScoredChunk } from "../types";
 
 export interface VectorSearchStore {
   search(embedding: number[], limit: number): Promise<RetrievalResult[]>;

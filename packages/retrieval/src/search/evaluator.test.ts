@@ -8,8 +8,8 @@ import {
   type EvaluationQuery,
   type EvaluationRetriever,
 } from "./evaluator";
-import type { Chunk } from "./chunker";
-import type { RetrievalResult } from "./types";
+import type { Chunk } from "../types";
+import type { RetrievalResult } from "../types";
 
 function makeRetriever(resultsByQuery: Record<string, readonly string[]>): EvaluationRetriever {
   return {

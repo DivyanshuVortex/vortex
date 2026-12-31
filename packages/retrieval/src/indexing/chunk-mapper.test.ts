@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "@vortex/db";
 import { VectorStore } from "./store";
 import { dbChunkToChunk } from "./chunk-mapper";
-import type { Chunk } from "./chunker";
+import type { Chunk } from "../types";
 
 test("stored chunks restore parent IDs and dependencies after create and update", async () => {
   const root = mkdtempSync(join(tmpdir(), "vortex-mapper-"));

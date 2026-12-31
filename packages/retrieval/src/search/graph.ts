@@ -1,7 +1,7 @@
 import { prisma, type PrismaClient } from "@vortex/db";
-import { dbChunkToChunk } from "./chunk-mapper";
-import { Chunk } from "./chunker";
-import { ScoredChunk } from "./types";
+import { dbChunkToChunk } from "../indexing/chunk-mapper";
+import type { Chunk } from "../types";
+import { ScoredChunk } from "../types";
 
 // ─────────────────────────────────────────────
 // Distance-weighted graph scores

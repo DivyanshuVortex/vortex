@@ -1,6 +1,7 @@
 import * as path from "path";
 import crypto from "crypto";
-import { Chunk, ChunkKind, createChunkId } from "../chunker";
+import type { Chunk, ChunkKind } from "../../types";
+import { createChunkId } from "../chunk-identity";
 import { LanguageParser } from "./parser-registry";
 
 /**
@@ -417,33 +418,22 @@ class TreeSitterParser implements LanguageParser {
 // Factory function
 // ─────────────────────────────────────────────
 
-/**
- * Try to load native tree-sitter first, fall back to web-tree-sitter.
- * Returns an array of parser instances for all supported languages.
- */
 export function createTreeSitterParsers(): LanguageParser[] {
-  const parsers: LanguageParser[] = [];
-
-  // Try native tree-sitter first
   let Parser: any;
-  let useNative = false;
-
   try {
     Parser = require("tree-sitter");
-    useNative = true;
   } catch {
-    // Native bindings not available (no C++ compiler)
-    // In the future, could fall back to web-tree-sitter here
-    throw new Error("tree-sitter native bindings not available. Install a C++ compiler or use web-tree-sitter.");
+    return [];
   }
 
+  const parsers: LanguageParser[] = [];
   for (const config of ALL_CONFIGS) {
     try {
       const grammar = require(config.grammarModule);
       const parser = new TreeSitterParser(Parser, grammar, config);
       parsers.push(parser);
-    } catch (err) {
-      console.warn(`[TreeSitter] Failed to load ${config.grammarModule}:`, (err as Error).message);
+    } catch {
+      continue;
     }
   }
 

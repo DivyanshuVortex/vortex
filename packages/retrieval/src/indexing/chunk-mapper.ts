@@ -1,5 +1,5 @@
 import type { Chunk as StoredChunk } from "@vortex/db";
-import type { Chunk, ChunkKind } from "./chunker";
+import type { Chunk, ChunkKind } from "../types";
 
 export function dbChunkToChunk(dbChunk: StoredChunk): Chunk {
   return {

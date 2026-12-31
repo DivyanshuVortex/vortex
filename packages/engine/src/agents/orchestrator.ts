@@ -1,4 +1,4 @@
-import { groundReviewFindings } from "./grounding";
+import { groundReviewFindings } from "../context/grounding";
 import { SynthesizerAgent } from "./synthesizer-agent";
 import {
   AgentInput,
@@ -11,8 +11,8 @@ import {
   CombinedReviewOutput,
 } from "./types";
 import { AgentTool } from "../tools/tool-types";
-import { generateStructured } from "../llm-structured";
-import { createGeminiClient } from "../llm";
+import { generateStructured } from "../llm/llm-structured";
+import { createGeminiClient } from "../llm/llm";
 import { GoogleGenAI } from "@google/genai";
 import { Prompts } from "@vortex/shared";
 

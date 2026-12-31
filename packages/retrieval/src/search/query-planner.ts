@@ -1,5 +1,5 @@
 import { HybridRetriever } from "./hybrid-retriever";
-import { HybridRetrieverConfig, RetrievalResult } from "./types";
+import { HybridRetrieverConfig, RetrievalResult } from "../types";
 
 export type QueryExpansion = (query: string) => Promise<string[]>;
 

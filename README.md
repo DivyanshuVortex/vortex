@@ -39,6 +39,10 @@ You can also pass inline environment variables or an explicit `--env-file <path>
 
 ### Your First Commands
 
+`vortex init` needs Node.js and write access to the project directory. It uses Git to list tracked files when available and can scan a directory directly. Embeddings run locally and need internet access on the first run unless the MiniLM model is already cached. No LLM API key is needed for indexing.
+
+Tree-sitter parsers and HNSW vector search are optional native add-ons. Installing them from source can require Python and a C++ build toolchain. Without them, Vortex still uses the TypeScript parser for JS and TS, a fallback parser for other supported languages, and exact vector search over embeddings stored in SQLite.
+
 ```bash
 # 1. Initialize the local vector and BM25 indexes for your repository
 vortex init

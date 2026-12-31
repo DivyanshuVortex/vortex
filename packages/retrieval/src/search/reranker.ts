@@ -1,6 +1,6 @@
 import { pipeline, env } from "@xenova/transformers";
-import { Chunk } from "./chunker";
-import { ScoredChunk } from "./types";
+import type { Chunk } from "../types";
+import { ScoredChunk } from "../types";
 
 // Configure transformers for server-side usage
 env.allowLocalModels = true;

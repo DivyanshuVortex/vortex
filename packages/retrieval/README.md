@@ -2,13 +2,21 @@
 
 Hybrid code retrieval and offline evaluation package for Vortex.
 
+## Source layout
+
+- [Chunking](src/chunking) discovers and parses files into [chunk records](src/types.ts).
+- [Indexing](src/indexing) generates embeddings and maintains the vector and keyword indexes.
+- [Search](src/search) retrieves, expands, and ranks candidates from those indexes.
+
+The engine's [Indexer](../engine/src/indexer.ts) coordinates repository indexing and search. The engine keeps [context assembly](../engine/src/context), [model calls](../engine/src/llm), [tools](../engine/src/tools), and the [agent loop](../engine/src/agents) in separate folders.
+
 ## Evaluation Harness Overview
 
 The retrieval evaluation harness provides reproducible offline measurement of ranking and fusion behavior:
 
-- `evaluateRetriever` (`src/evaluator.ts`): Runs a labeled query set against any `EvaluationRetriever` and computes per-query and aggregate `Recall@K` and Mean Reciprocal Rank (`MRR`).
-- `fuseRankedResults` (`src/ranking.ts`): Performs weighted Reciprocal Rank Fusion (RRF) across `vector`, `bm25`, and `graph` candidate lists, with configurable `rrfK`, `sourceWeights`, and `exactSymbolBoost` for definition chunks.
-- `HybridRetriever` (`src/hybrid-retriever.ts`): Orchestrates parallel vector + BM25 candidate retrieval, optional dependency-graph expansion, RRF fusion, optional cross-encoder reranking, and per-file / token-budget final selection.
+- [`evaluateRetriever`](src/search/evaluator.ts) runs labeled queries and computes per-query and aggregate Recall@K and Mean Reciprocal Rank.
+- [`fuseRankedResults`](src/search/ranking.ts) combines vector, BM25, and graph candidates using weighted Reciprocal Rank Fusion and exact-symbol boosting.
+- [`HybridRetriever`](src/search/hybrid-retriever.ts) coordinates parallel candidate retrieval, graph expansion, fusion, reranking, and context selection.
 
 ## Benchmark Results
 

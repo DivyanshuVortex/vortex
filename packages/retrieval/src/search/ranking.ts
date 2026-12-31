@@ -1,5 +1,5 @@
-import { Chunk, ChunkKind } from "./chunker";
-import { RetrievalResult, ScoredChunk } from "./types";
+import type { Chunk, ChunkKind } from "../types";
+import { RetrievalResult, ScoredChunk } from "../types";
 
 export type FusionSource = "vector" | "bm25" | "graph";
 

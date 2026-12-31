@@ -1,6 +1,6 @@
-import { dbChunkToChunk } from "./chunk-mapper";
-import { Chunk } from "./chunker";
-import { BM25Index } from "./bm25";
+import { dbChunkToChunk } from "../indexing/chunk-mapper";
+import type { Chunk } from "../types";
+import { BM25Index } from "../indexing/bm25";
 import { createQueryChunk } from "@vortex/shared";
 import { fuseRankedResults, validateRankingOptions, type RankingOptions } from "./ranking";
 import type {
@@ -18,7 +18,7 @@ import {
   HybridRetrieverConfig,
   DEFAULT_RETRIEVAL_PROFILE,
   RetrievalProfile,
-} from "./types";
+} from "../types";
 
 const PROFILE_NUMERIC_FIELDS: readonly (keyof RetrievalProfile)[] = [
   "vectorCandidates",

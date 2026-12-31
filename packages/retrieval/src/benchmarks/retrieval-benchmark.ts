@@ -1,5 +1,5 @@
-import { BM25Index } from "../bm25";
-import type { Chunk, ChunkKind } from "../chunker";
+import { BM25Index } from "../indexing/bm25";
+import type { Chunk, ChunkKind } from "../types";
 import {
   adaptRetrievalResultsRetriever,
   createBM25EvaluationRetriever,
@@ -7,14 +7,14 @@ import {
   evaluateRetriever,
   type EvaluationReport,
   type EvaluationRetriever,
-} from "../evaluator";
-import { HybridRetriever } from "../hybrid-retriever";
+} from "../search/evaluator";
+import { HybridRetriever } from "../search/hybrid-retriever";
 import type {
   ChunkLoader,
   ChunkReranker,
   QueryEmbedder,
   VectorSearchStore,
-} from "../retriever-dependencies";
+} from "../search/retriever-dependencies";
 import type { RetrievalResult, ScoredChunk } from "../types";
 import {
   BENCHMARK_CORPUS,

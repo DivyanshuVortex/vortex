@@ -2,6 +2,7 @@
   "name": "@vortex/db",
   "version": "0.20.0",
   "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "scripts": {
     "build": "prisma generate && tsup src/index.ts --format cjs,esm --dts",

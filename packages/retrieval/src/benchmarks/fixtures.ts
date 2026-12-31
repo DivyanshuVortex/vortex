@@ -1,5 +1,6 @@
-import { Chunk, ChunkKind, computeContentHash, createChunkId } from "../chunker";
-import type { EvaluationQuery } from "../evaluator";
+import type { Chunk, ChunkKind } from "../types";
+import { computeContentHash, createChunkId } from "../chunking/chunk-identity";
+import type { EvaluationQuery } from "../search/evaluator";
 
 interface ChunkSpec {
   file: string;

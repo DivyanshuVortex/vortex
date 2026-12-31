@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createChunkId } from "./chunker";
+import { createChunkId } from "./chunk-identity";
 
 describe("chunk IDs", () => {
   it("distinguishes identical symbols at different source locations", () => {

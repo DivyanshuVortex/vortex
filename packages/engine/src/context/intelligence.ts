@@ -1,7 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
-import { ReviewOrchestrator } from "./agents/orchestrator";
-import { OrchestratedReview, AgentContextChunk } from "./agents/types";
-import { createGeminiClient, generateWithRetry } from "./llm";
+import { ReviewOrchestrator } from "../agents/orchestrator";
+import { OrchestratedReview, AgentContextChunk } from "../agents/types";
+import { createGeminiClient, generateWithRetry } from "../llm/llm";
 import { execSync } from "child_process";
 import * as crypto from "crypto";
 import { Prompts } from "@vortex/shared";
@@ -90,7 +90,7 @@ export class IntelligenceAgent {
    * Expands a single query into 3-5 variants for better retrieval recall.
    */
   async expandQuery(query: string): Promise<string[]> {
-    const prompt = `You are a search query expansion assistant. 
+    const prompt = `You are a search query expansion assistant.
 Given the user query, generate 3-5 distinct, highly relevant search queries that capture different keywords or ways to express the intent.
 Return ONLY a valid JSON array of strings.
 Query: "${query}"`;

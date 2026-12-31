@@ -1,5 +1,7 @@
 import { prisma } from "@vortex/db";
 import * as crypto from "crypto";
+import * as fs from "fs";
+import * as path from "path";
 
 export interface CacheKeyParams {
   provider: string;
@@ -209,8 +211,6 @@ export class LLMCacheManager {
 
     let storageBytes = 0;
     try {
-      const fs = require("fs");
-      const path = require("path");
       const dbPath = path.resolve(process.cwd(), ".vortex.db");
       if (fs.existsSync(dbPath)) {
         storageBytes = fs.statSync(dbPath).size;

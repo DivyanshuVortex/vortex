@@ -7,7 +7,7 @@
     "vortex": "./dist/index.js"
   },
   "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --external @xenova/transformers --external tree-sitter --external tree-sitter-python --external tree-sitter-go --external tree-sitter-rust --external tree-sitter-java --external tree-sitter-c --external tree-sitter-cpp --external hnswlib-node",
+    "build": "tsup",
     "dev": "tsx src/index.ts",
     "watch": "tsup src/index.ts --format cjs,esm --watch",
     "lint": "eslint .",
@@ -30,7 +30,8 @@
     "marked": "^15.0.12",
     "marked-terminal": "^7.3.0",
     "ora": "^9.4.0",
-    "zod": "^4.4.3"
+    "zod": "^4.4.3",
+    "typescript": "5.9.2"
   },
   "devDependencies": {
     "@types/marked-terminal": "^6.1.1",
@@ -42,7 +43,16 @@
     "@vortex/db": "workspace:*",
     "@vortex/typescript-config": "workspace:*",
     "tsup": "^8.0.2",
-    "tsx": "^4.21.0",
-    "typescript": "5.9.2"
+    "tsx": "^4.21.0"
+  },
+  "optionalDependencies": {
+    "hnswlib-node": "^3.0.0",
+    "tree-sitter": "^0.25.1",
+    "tree-sitter-c": "^0.24.1",
+    "tree-sitter-cpp": "^0.23.4",
+    "tree-sitter-go": "^0.25.0",
+    "tree-sitter-java": "^0.23.5",
+    "tree-sitter-python": "^0.25.0",
+    "tree-sitter-rust": "^0.24.0"
   }
 }

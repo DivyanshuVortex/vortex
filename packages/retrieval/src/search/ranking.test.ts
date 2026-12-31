@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Chunk, ChunkKind } from "./chunker";
+import type { Chunk, ChunkKind } from "../types";
 import {
   fuseRankedResults,
   validateRankingOptions,
   type FusionSource,
 } from "./ranking";
-import type { ScoredChunk } from "./types";
+import type { ScoredChunk } from "../types";
 
 function makeChunk(
   id: string,

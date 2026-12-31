@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { runRetrievalBenchmark } from "./retrieval-benchmark";
-import type { EvaluationReport } from "../evaluator";
+import type { EvaluationReport } from "../search/evaluator";
 
 const FLOAT_TOLERANCE = 1e-9;
 

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type { Chunk } from "./chunker";
-import type { BM25Index, BM25SearchResult } from "./bm25";
+import type { Chunk } from "../types";
+import type { BM25Index, BM25SearchResult } from "../indexing/bm25";
 import { HybridRetriever } from "./hybrid-retriever";
 import type {
   ChunkLoader,
@@ -10,7 +10,7 @@ import type {
   QueryEmbedder,
   VectorSearchStore,
 } from "./retriever-dependencies";
-import type { RetrievalResult, ScoredChunk } from "./types";
+import type { RetrievalResult, ScoredChunk } from "../types";
 
 function makeChunk(overrides: Partial<Chunk> & { id: string }): Chunk {
   return {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "@vortex/db";
 import { VectorStore } from "./store";
-import type { Chunk } from "./chunker";
+import type { Chunk } from "../types";
 
 function makeChunk(id: string, file: string): Chunk {
   return {

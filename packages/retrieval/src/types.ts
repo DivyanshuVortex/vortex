@@ -1,5 +1,46 @@
-import { Chunk, ChunkKind } from "./chunker";
-import type { RankingOptions } from "./ranking";
+import type { RankingOptions } from "./search/ranking";
+
+export type ChunkKind =
+  | "function"
+  | "class"
+  | "method"
+  | "interface"
+  | "type"
+  | "enum"
+  | "variable"
+  | "block"
+  | "module"
+  | "import";
+
+export interface Chunk {
+  id: string;
+
+  file: string;
+  language: string;
+
+  name: string;
+  symbolPath: string;
+
+  kind: ChunkKind;
+
+  parent?: string;
+  /** ID of the parent chunk (for hierarchical retrieval) */
+  parentId?: string;
+
+  isExported: boolean;
+  isAsync: boolean;
+
+  signature?: string;
+
+  dependencies: string[];
+
+  startLine: number;
+  endLine: number;
+
+  hash: string;
+
+  content: string;
+}
 
 /**
  * Result from the retrieval pipeline with provenance and scoring.
