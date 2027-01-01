@@ -53,11 +53,12 @@ export class FileEditTool implements AgentTool {
     if (!filePath) {
       return { status: "error", output: "Error: 'path' argument is required." };
     }
-    if (target === undefined) {
-      return { status: "error", output: "Error: 'target' argument is required." };
+    const reread = `Use read_file on ${JSON.stringify(filePath)} for the affected lines and copy the current text exactly.`;
+    if (typeof target !== "string" || target.length === 0) {
+      return { status: "error", output: `Error: 'target' must contain a non-empty, exact block. ${reread}` };
     }
     if (replacement === undefined) {
-      return { status: "error", output: "Error: 'replacement' argument is required." };
+      return { status: "error", output: "Error: Include 'replacement' in the tool call. An empty replacement deletes the target." };
     }
 
     let absolutePath: string;
@@ -88,17 +89,15 @@ export class FileEditTool implements AgentTool {
       absolutePath = new WorkspaceAccess(this.cwd).resolveWrite(filePath);
       const originalContent = fs.readFileSync(absolutePath, "utf8");
       
-      const occurrences = originalContent.split(target).length - 1;
-      
-      if (occurrences === 0) {
-        return { status: "error", output: "Error: The exact 'target' string was not found in the file. Ensure you matched indentation and formatting perfectly." };
+      const offset = originalContent.indexOf(target);
+      if (offset === -1) {
+        return { status: "error", output: `Error: The exact 'target' string was not found. ${reread} Preserve whitespace and line endings.` };
       }
-      
-      if (occurrences > 1) {
-        return { status: "error", output: `Error: The 'target' string was found ${occurrences} times in the file. The target must be unique to avoid accidental replacements of the wrong block.` };
+      if (originalContent.indexOf(target, offset + 1) !== -1) {
+        return { status: "error", output: `Error: The 'target' string matches more than once. ${reread} Include a nearby unique line in the target.` };
       }
 
-      const newContent = originalContent.replace(target, replacement);
+      const newContent = originalContent.slice(0, offset) + replacement + originalContent.slice(offset + target.length);
       
       if (signal?.aborted) return { status: "error", output: "Error: File operation aborted." };
       const previousGeneration = invalidateWorkspaceIndex(this.cwd, this.syncFiles ? absolutePath : undefined);

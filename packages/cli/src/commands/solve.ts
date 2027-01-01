@@ -19,7 +19,8 @@ import {
   AgentContextChunk,
   IntelligenceAgent,
   Indexer,
-  dedupeContextChunks,
+  readTaskEvidence,
+  selectTaskEvidence,
   formatLLMUsage,
   discoverRepoConventions
 } from "@vortex/engine";
@@ -74,10 +75,12 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     const indexer = new Indexer(rootPath);
     const agent = new AutonomousAgent(undefined, rootPath);
 
-    if (!options.contextChunks || options.contextChunks.length === 0) {
+    const directEvidence = readTaskEvidence(rootPath, prompt);
+    let retrieved = [...(options.contextChunks ?? [])];
+    if (retrieved.length === 0) {
       try {
         const relevantContext = await indexer.hybridSearch(prompt, 15);
-        options.contextChunks = relevantContext.map(res => ({
+        retrieved = relevantContext.map(res => ({
           file: res.chunk.file,
           symbolPath: res.chunk.symbolPath || "anonymous",
           content: res.chunk.content,
@@ -87,7 +90,6 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
         }));
       } catch (e) {
         console.warn(chalk.yellow("⚠️ Could not search vector store. Did you run 'vortex init'?"));
-        options.contextChunks = [];
       }
     }
 
@@ -103,7 +105,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
           break;
         }
         if (!result.output.startsWith("Search sources")) continue;
-        (options.contextChunks ??= []).push({
+        retrieved.push({
           file: "Web Search Result",
           symbolPath: query,
           content: result.output,
@@ -113,13 +115,15 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     }
 
     spinner.text = "Planning approach...";
-    let executionPlanStr = await intelligenceAgent.generateExecutionPlan(prompt, options.contextChunks || []);
+    const planningEvidence = selectTaskEvidence(rootPath, prompt, directEvidence, retrieved);
+    const executionPlanStr = await intelligenceAgent.generateExecutionPlan(prompt, planningEvidence);
     
     let planSummary = "task";
     let stepCount = 0;
     let executionPlan = "";
     let planSteps: string[] = [];
     let filesToRead: string[] = [];
+    let outcomeChecks: string[] = [];
     try {
       const parsedPlan = JSON.parse(executionPlanStr);
       planSummary = parsedPlan.summary || planSummary;
@@ -137,29 +141,29 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       } else {
         executionPlan = executionPlanStr;
       }
-      filesToRead = parsedPlan.filesToRead || [];
+      if (Array.isArray(parsedPlan.filesToRead)) {
+        filesToRead = parsedPlan.filesToRead.filter((file: unknown) => typeof file === "string").slice(0, 12);
+      }
+      if (Array.isArray(parsedPlan.outcomeChecks)) {
+        outcomeChecks = [...new Set<string>(parsedPlan.outcomeChecks.flatMap((check: unknown) =>
+          typeof check === "string" && check.trim() ? [check.trim().slice(0, 400)] : []
+        ))].slice(0, 6);
+      }
     } catch {
       executionPlan = executionPlanStr;
     }
 
     const readTool = new FileReadTool(rootPath);
-    if (Array.isArray(filesToRead)) {
-      for (const file of filesToRead) {
-        if (typeof file !== "string") continue;
-        const result = await readTool.executeStructured({ path: file });
-        if (result.status === "ok") {
-          (options.contextChunks ??= []).push({ file, symbolPath: "file", content: result.output, kind: "file" });
-        }
-      }
-    }
-    if (options.contextChunks && options.contextChunks.length > 0) {
-      options.contextChunks = dedupeContextChunks(options.contextChunks, rootPath);
-    }
+    const plannedEvidence = readTaskEvidence(rootPath, prompt, filesToRead);
+    const executionEvidence = selectTaskEvidence(rootPath, prompt, [...directEvidence, ...plannedEvidence], retrieved);
 
     spinner.stopAndPersist({ symbol: chalk.green('✔'), text: `Plan ready  ·  ${planSummary}  (${stepCount} steps)\n` });
 
     console.log(`\n${chalk.cyan.dim("─── Execution Plan ───")}`);
     console.log(chalk.gray(executionPlan));
+    if (outcomeChecks.length) {
+      console.log(chalk.gray("\nOutcome checks\n" + outcomeChecks.map(check => `- ${check}`).join("\n")));
+    }
     console.log(`${chalk.cyan.dim("──────────────────────")}\n`);
 
     if (!options.autoApprove) {
@@ -227,7 +231,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
       evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: 'LOW' as any },
       plan: { steps: planSteps, currentStepIndex: 0, completedSteps: [] },
       execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
-      verification: { contractItems: [], passed: [], failed: [] },
+      verification: { contractItems: outcomeChecks, passed: [], failed: [] },
       verdict: 'IN_PROGRESS' as any
     };
 
@@ -243,7 +247,7 @@ export async function solveCommand(prompt: string, options: { autoApprove?: bool
     const result = await agent.run(
       {
         diff: enrichedPrompt,
-        contextChunks: options.contextChunks || [],
+        contextChunks: executionEvidence,
       },
       {
         initialState,

@@ -37,7 +37,7 @@ export class AutonomousAgent extends BaseAgent {
     const { diff, contextChunks, memories } = input;
     const parts = [`USER TASK:\n${diff}`];
     if ((contextChunks && contextChunks.length > 0) || (memories && memories.length > 0)) {
-      parts.push(formatContextEvidence(contextChunks ?? [], memories ?? [], this.agentRootDir));
+      parts.push(formatContextEvidence(contextChunks ?? [], memories ?? [], this.agentRootDir, 32 * 1024));
     }
     return parts.join("\n\n");
   }

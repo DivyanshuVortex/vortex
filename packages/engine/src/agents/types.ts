@@ -73,6 +73,7 @@ export interface AgentState {
     contractItems: string[];
     passed: string[];
     failed: string[];
+    outcomes?: Array<{ index: number; status: "PASS" | "FAIL" | "UNVERIFIED"; evidence: string }>;
   };
   verdict: 'IN_PROGRESS' | 'COMPLETE' | 'INCOMPLETE';
 }

@@ -737,3 +737,51 @@ test("BaseAgent tracks completed plan steps and nudges once if explicit plan ste
   ]);
   assert.equal(res.runOutcome?.state.plan.currentStepIndex, 2);
 });
+
+test("a passing build cannot replace observed task outcome evidence", async () => {
+  const agent = new TestAgent([
+    "FINAL_ANSWER: Build passed.",
+    "<state_update><outcome_check><index>1</index><status>PASS</status><evidence>The message changed.</evidence></outcome_check></state_update>\nFINAL_ANSWER: Done.",
+  ]);
+  agent.registerTools([{ name: "noop", description: "noop", async execute() { return "ok"; } }]);
+  const result = await agent.run({ diff: "Update the success message", contextChunks: [] }, {
+    maxSteps: 2,
+    verifyCommand: 'node -e "process.exit(0)"',
+    initialState: {
+      evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "LOW" },
+      plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+      execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+      verification: { contractItems: ["The success message changed"], passed: [], failed: [] },
+      verdict: "IN_PROGRESS",
+    },
+  });
+  assert.equal(result.runOutcome?.status, "INCOMPLETE");
+  assert.match(result.runOutcome?.reason ?? "", /success message changed/);
+  assert.deepEqual(result.runOutcome?.state.verification.passed, []);
+});
+
+test("completion uses terminal outcome reports after inspecting the result", async () => {
+  const agent = new TestAgent([
+    "I will send FINAL_ANSWER after inspection.",
+    "<tool_call><name>inspect</name></tool_call>",
+    "<state_update><outcome_check><index>1</index><status>PASS</status><evidence>inspect returned Saved.</evidence></outcome_check></state_update>\nFINAL_ANSWER: Success message updated.",
+  ]);
+  agent.registerTools([{ name: "inspect", description: "Read the message", effect: "read", async execute() { return "Saved."; } }]);
+  const result = await agent.run({ diff: "Update the success message", contextChunks: [] }, {
+    maxSteps: 3,
+    verifyCommand: 'node -e "process.exit(0)"',
+    initialState: {
+      evidence: { filesRead: [], symbolsObserved: [], dependenciesObserved: [], externalSchemasFound: {}, confidence: "LOW" },
+      plan: { steps: [], currentStepIndex: 0, completedSteps: [] },
+      execution: { filesModified: [], commandsRun: [], lastError: null, consecutiveFailures: 0 },
+      verification: { contractItems: ["The success message changed"], passed: [], failed: [] },
+      verdict: "IN_PROGRESS",
+    },
+  });
+  assert.equal(result.runOutcome?.status, "COMPLETE");
+  assert.equal(result.runOutcome?.iterations, 3);
+  assert.deepEqual(result.runOutcome?.state.verification.outcomes, [
+    { index: 1, status: "PASS", evidence: "inspect returned Saved." },
+  ]);
+  assert.equal(result.runOutcome?.state.verification.passed.length, 1);
+});

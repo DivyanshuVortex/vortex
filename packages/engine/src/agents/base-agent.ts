@@ -123,8 +123,9 @@ export abstract class BaseAgent {
       .replace(/```[\s\S]*?```/g, "")
       .replace(/`[^`\n]*`/g, "")
       .replace(/<think>[\s\S]*?<\/think>/gi, "")
+      .replace(/<state_update>[\s\S]*?<\/state_update>/gi, "")
       .replace(/<([a-zA-Z0-9_]+_)?tool_call>[\s\S]*?<\/\1tool_call>/gi, "");
-    return /\bFINAL_ANSWER\b/.test(stripped);
+    return /^[ \t]*FINAL_ANSWER(?:[ \t]*:|[ \t]*$)/m.test(stripped);
   }
 
   private formatTerminalOutput(latestSummary: string, stopNotice: string): string {
@@ -170,6 +171,7 @@ export abstract class BaseAgent {
     let iterations = 0;
     let latestSummary = "";
     let planNudged = false;
+    let observedOutcomeEvidence = false;
 
     const state: AgentState = options?.initialState
       ? structuredClone(options.initialState)
@@ -233,6 +235,9 @@ export abstract class BaseAgent {
 
         const toolCalls = this.extractToolCalls(response);
         const hasFinalAnswer = this.hasStandaloneFinalAnswer(response);
+        if (toolCalls.length === 0 && state.verification.contractItems.length > 0) {
+          this.recordOutcomeChecks(state, stateUpdateMatch?.[1] ?? "");
+        }
 
         if (toolCalls.length === 0) {
           if (state.verdict === "INCOMPLETE") {
@@ -292,6 +297,13 @@ export abstract class BaseAgent {
               hasError = true;
               lastErrorMessage = item.result.output;
             } else {
+              if (call.name === "shell_execute") {
+                observedOutcomeEvidence = true;
+              } else if (tool?.effect === "mutate") {
+                observedOutcomeEvidence = false;
+              } else if (tool?.effect === "read" && call.name !== "rag_search" && call.name !== "web_search") {
+                observedOutcomeEvidence = true;
+              }
               const isEditOrWrite =
                 call.name === "write_file" ||
                 call.name === "file_write" ||
@@ -360,6 +372,23 @@ export abstract class BaseAgent {
         }
 
         if (state.verdict === "COMPLETE") {
+          const pendingOutcomes = state.verification.contractItems.flatMap((item, i) =>
+            toolCalls.length === 0 && observedOutcomeEvidence &&
+              state.verification.outcomes?.some(report => report.index === i + 1 && report.status === "PASS")
+              ? []
+              : [`${i + 1}. ${item}`]
+          );
+          if (pendingOutcomes.length > 0) {
+            const reason = `Task outcomes still need evidence: ${pendingOutcomes.join("; ")}`;
+            if (iterations >= this.maxToolIterations) return makeIncomplete(reason);
+            state.verdict = "IN_PROGRESS";
+            historyEntries.push({
+              kind: "message",
+              text: `[System] ${reason}\nInspect the resulting diff or run a focused check. Report each outcome in a tool-free terminal response, or mark the task INCOMPLETE.`,
+            });
+            continue;
+          }
+
           const remainingSteps = state.plan.steps.filter((step) => !state.plan.completedSteps.includes(step));
           if (remainingSteps.length > 0 && !planNudged && iterations < this.maxToolIterations) {
             planNudged = true;
@@ -714,6 +743,20 @@ export abstract class BaseAgent {
     }
   }
 
+  private recordOutcomeChecks(state: AgentState, xml: string): void {
+    const reports = new Map<number, NonNullable<AgentState["verification"]["outcomes"]>[number]>();
+    for (const [, block = ""] of xml.matchAll(/<outcome_check>([\s\S]*?)<\/outcome_check>/gi)) {
+      const index = Number(block.match(/<index>\s*(\d+)\s*<\/index>/i)?.[1]);
+      const status = block.match(/<status>\s*(PASS|FAIL|UNVERIFIED)\s*<\/status>/)?.[1];
+      const evidence = block.match(/<evidence>([\s\S]*?)<\/evidence>/i)?.[1]?.trim();
+      if (!Number.isInteger(index) || index < 1 || index > state.verification.contractItems.length) continue;
+      if (status !== "PASS" && status !== "FAIL" && status !== "UNVERIFIED") continue;
+      if (status === "PASS" && !evidence) continue;
+      reports.set(index, { index, status, evidence: evidence?.slice(0, 600) ?? "" });
+    }
+    state.verification.outcomes = [...reports.values()];
+  }
+
   /**
    * Decode XML content: strip CDATA wrappers and unescape XML entities in a single pass.
    */
@@ -828,7 +871,7 @@ export abstract class BaseAgent {
           args,
           isXml: true,
           prefix,
-          parseError: `Error: Malformed XML in <tool_call>${toolLabel}: <${tagName}> was not closed with </${tagName}>${foundDetail}. Match every opening and closing tag, and keep replace_in_file targets short or use write_file for full rewrites.`,
+          parseError: `Error: Malformed XML in <tool_call>${toolLabel}: <${tagName}> was not closed with </${tagName}>${foundDetail}. Resend the call with matching tags. For code, use <${tagName}><![CDATA[code]]></${tagName}> and keep edits short.`,
         };
       }
 

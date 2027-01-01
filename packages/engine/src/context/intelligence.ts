@@ -139,7 +139,7 @@ Query: "${query}"`;
    * This is used to pre-plan autonomous agent runs.
    */
   public async generateExecutionPlan(task: string, contextChunks: readonly ContextChunk[]): Promise<string> {
-    const prompt = Prompts.executionPlan(task, formatContextEvidence(contextChunks));
+    const prompt = Prompts.executionPlan(task, formatContextEvidence(contextChunks, [], this.rootDir, 24 * 1024));
 
     let result = await this.callLLM(prompt, {
       commitHash: this.getCurrentCommitHash(),
